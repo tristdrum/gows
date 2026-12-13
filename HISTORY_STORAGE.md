@@ -58,9 +58,12 @@ Use the reaction's provider display name first and the linked device's
 provider push name when missing. Never read saved contact labels under
 `chats:read`. No request downloads history, emits receipts or alters unread counts.
 
-Where stored group metadata identifies both `IsAnnounce` and
-`IsDefaultSubGroup`, the community announcement group is excluded.
-Admin-only groups remain eligible.
+A group requires a matching cached `gows_groups` JID and explicit boolean
+`IsAnnounce` and `IsDefaultSubGroup` flags. Both true identify a community
+announcement group. An admin-only ordinary group remains eligible. Missing,
+invalid, incomplete or mismatched metadata leaves summaries unavailable
+and blocks the detail lookup used to verify changes. Reads never fetch a
+group or warm a cache.
 
 GOWS indexes structured standalone reaction target IDs regardless of the
 legacy `is_real` bit. The expression index is additive and leaves

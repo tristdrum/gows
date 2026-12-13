@@ -13,7 +13,7 @@ import (
 
 func TestReactionsHistoryCannotMoveToAnotherOriginal(t *testing.T) {
 	forMessageDatabases(t, func(t *testing.T, s *SqlMessageStore) {
-		orig := editOriginal(&waE2E.Message{Conversation: proto.String("original")})
+		orig := groupReactionOriginal(t, s, &waE2E.Message{Conversation: proto.String("original")})
 		at := orig.Info.Timestamp.UnixMilli() + 1
 		require.NoError(t, s.UpsertOneMessage(snapshot(orig, reactionSession.Owner, "💚", at)))
 		require.NoError(t, s.UpsertOneMessage(orig))
@@ -30,7 +30,7 @@ func TestReactionsHistoryCannotMoveToAnotherOriginal(t *testing.T) {
 
 func TestReactionsLegacyClassifiedActionsUseVerifiedContent(t *testing.T) {
 	forMessageDatabases(t, func(t *testing.T, s *SqlMessageStore) {
-		orig := editOriginal(&waE2E.Message{Conversation: proto.String("legacy")})
+		orig := groupReactionOriginal(t, s, &waE2E.Message{Conversation: proto.String("legacy")})
 		require.NoError(t, s.UpsertOneMessage(orig))
 		for i, text := range []string{"👍", ""} {
 			action := standalone(orig, peer, text, orig.Info.Timestamp.UnixMilli()+int64(i)+1)
@@ -66,7 +66,7 @@ func TestReactionsExcludeKnownCommunityAnnouncements(t *testing.T) {
 
 func TestReactionsLinkedDeviceAndDirectAliasPerspectives(t *testing.T) {
 	forMessageDatabases(t, func(t *testing.T, s *SqlMessageStore) {
-		orig := editOriginal(&waE2E.Message{Conversation: proto.String("synthetic group")})
+		orig := groupReactionOriginal(t, s, &waE2E.Message{Conversation: proto.String("synthetic group")})
 		at := orig.Info.Timestamp.UnixMilli() + 1
 		peerLID := types.NewJID("92501", types.HiddenUserServer)
 		require.NoError(t, s.UpsertOneMessage(orig))
@@ -86,7 +86,7 @@ func TestReactionsLinkedDeviceAndDirectAliasPerspectives(t *testing.T) {
 		require.Nil(t, r.MyReaction)
 		require.Equal(t, peer.String(), r.Actors[0].ActorID)
 
-		incoming := editOriginal(&waE2E.Message{Conversation: proto.String("other device")})
+		incoming := groupReactionOriginal(t, s, &waE2E.Message{Conversation: proto.String("other device")})
 		incoming.Info.Sender, incoming.Info.SenderAlt = peerLID, peer
 		incoming.Info.IsFromMe = false
 		require.NoError(t, s.UpsertOneMessage(incoming))
@@ -101,5 +101,39 @@ func TestReactionsLinkedDeviceAndDirectAliasPerspectives(t *testing.T) {
 		reply.Message.Message.ReactionMessage.Key.RemoteJID = proto.String(reactionSession.LID.String())
 		require.NoError(t, s.UpsertOneMessage(reply))
 		require.Equal(t, map[string]int{"❤️": 1}, readDetail(t, s, dm).Counts)
+	})
+}
+
+func TestReactionsRequirePositiveGroupMetadata(t *testing.T) {
+	forMessageDatabases(t, func(t *testing.T, s *SqlMessageStore) {
+		m := editOriginal(&waE2E.Message{Conversation: proto.String("private group")})
+		require.NoError(t, s.UpsertOneMessage(m))
+		require.NoError(t, s.UpsertOneMessage(standalone(m, peer, "🙌", m.Info.Timestamp.UnixMilli()+1)))
+		ordinary := groupReactionOriginal(t, s, &waE2E.Message{Conversation: proto.String("verified")})
+		require.NoError(t, s.UpsertOneMessage(ordinary))
+		jid := m.Info.Chat.String()
+		for name, raw := range map[string]string{
+			"missing":                  "",
+			"corrupt":                  "{",
+			"wrong group":              `{"JID":"wrong@g.us","IsAnnounce":false,"IsDefaultSubGroup":false}`,
+			"unknown announce":         `{"JID":"` + jid + `","IsDefaultSubGroup":false}`,
+			"unknown default subgroup": `{"JID":"` + jid + `","IsAnnounce":false}`,
+			"null flag":                `{"JID":"` + jid + `","IsAnnounce":null,"IsDefaultSubGroup":false}`,
+			"invalid flag":             `{"JID":"` + jid + `","IsAnnounce":false,"IsDefaultSubGroup":"false"}`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				_, err := s.db.Exec("DELETE FROM gows_groups WHERE id=$1", jid)
+				require.NoError(t, err)
+				if raw != "" {
+					_, err = s.db.Exec("INSERT INTO gows_groups(id,name,data) VALUES($1,'fixture',$2)", jid, raw)
+					require.NoError(t, err)
+				}
+				_, err = s.GetMessageReactions(context.Background(), reactionSession, m.Info.Chat, m.Info.ID, 0, 10)
+				require.ErrorIs(t, err, storage.ErrNotFound)
+				require.NoError(t, s.AddReactionSummaries(context.Background(), reactionSession, []*storage.StoredMessage{m, ordinary}))
+				require.Equal(t, storage.UnavailableReactions(), m.MinReactions)
+				require.True(t, ordinary.MinReactions.OwnKnown)
+			})
+		}
 	})
 }

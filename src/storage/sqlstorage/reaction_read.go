@@ -125,10 +125,10 @@ func (s SqlMessageStore) projectReactions(ctx context.Context, session storage.R
 	if err != nil {
 		return nil, err
 	}
-	if err = excludeAnnouncementGroups(ctx, tx, targets); err != nil {
+	if err = requireOrdinaryReactionGroups(ctx, tx, targets); err != nil {
 		return nil, err
 	}
-	if err = readReactionEvents(ctx, tx, ids, targets); err != nil {
+	if err = readReactionEvents(ctx, tx, targets); err != nil {
 		return nil, err
 	}
 	aliases, err := reactionAliases(ctx, tx, session, chat, targets)
@@ -201,7 +201,14 @@ func reactionEventsQuery(dialect string, ids []string) (string, []any) {
 	return fmt.Sprintf("SELECT %s,id,jid,from_me,data FROM gows_messages WHERE (%s) IS NOT NULL AND %s LIMIT %d", target, target, expr, maxReactionEvidence+1), args
 }
 
-func readReactionEvents(ctx context.Context, tx *sqlx.Tx, ids []string, targets map[string]*reactionTarget) error {
+func readReactionEvents(ctx context.Context, tx *sqlx.Tx, targets map[string]*reactionTarget) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(targets))
+	for id := range targets {
+		ids = append(ids, id)
+	}
 	query, args := reactionEventsQuery(tx.DriverName(), ids)
 	rows, err := tx.QueryContext(ctx, tx.Rebind(query), args...)
 	if err != nil {
@@ -277,9 +284,10 @@ func readReactionNames(ctx context.Context, tx *sqlx.Tx, owner types.JID, actors
 	return nil
 }
 
-// WhatsMeow identifies a community announcement group by both flags.
-// An ordinary admin-only group has IsAnnounce alone and remains eligible.
-func excludeAnnouncementGroups(ctx context.Context, tx *sqlx.Tx, targets map[string]*reactionTarget) error {
+// Positive evidence requires the matching cached group and both flags.
+// A missing row can indicate a group we left or disabled group storage.
+// WhatsMeow identifies community announcements only when both flags are true.
+func requireOrdinaryReactionGroups(ctx context.Context, tx *sqlx.Tx, targets map[string]*reactionTarget) error {
 	groups := make(map[string][]string)
 	for id, t := range targets {
 		if i := t.original.Info; i.IsGroup {
@@ -306,14 +314,22 @@ func excludeAnnouncementGroups(ctx context.Context, tx *sqlx.Tx, targets map[str
 			return err
 		}
 		var info struct {
-			JID                           types.JID
-			IsAnnounce, IsDefaultSubGroup bool
+			JID                           string
+			IsAnnounce, IsDefaultSubGroup *bool
 		}
-		if json.Unmarshal(raw, &info) != nil || info.JID.String() != id || info.IsAnnounce && info.IsDefaultSubGroup {
-			for _, target := range groups[id] {
-				delete(targets, target)
-			}
+		if json.Unmarshal(raw, &info) == nil && info.JID == id &&
+			info.IsAnnounce != nil && info.IsDefaultSubGroup != nil &&
+			!(*info.IsAnnounce && *info.IsDefaultSubGroup) {
+			delete(groups, id)
 		}
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, unverified := range groups {
+		for _, id := range unverified {
+			delete(targets, id)
+		}
+	}
+	return nil
 }

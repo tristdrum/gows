@@ -22,6 +22,14 @@ var reactionSession = storage.ReactionSession{
 }
 var peer = types.NewJID("27760000020", types.DefaultUserServer)
 
+func groupReactionOriginal(t *testing.T, s *SqlMessageStore, content *waE2E.Message) *storage.StoredMessage {
+	t.Helper()
+	orig := editOriginal(content)
+	container := GContainer{db: s.db}
+	require.NoError(t, container.NewGroupStorage().UpsertOneGroup(&types.GroupInfo{JID: orig.Info.Chat}))
+	return orig
+}
+
 func reactionKey(chat types.JID, id string, mine bool, participant types.JID) *waCommon.MessageKey {
 	key := &waCommon.MessageKey{ID: &id, FromMe: &mine, RemoteJID: proto.String(chat.String())}
 	if !participant.IsEmpty() {
@@ -69,7 +77,7 @@ func readDetail(t *testing.T, s *SqlMessageStore, original *storage.StoredMessag
 
 func TestReactionsStorageReplayAndPaging(t *testing.T) {
 	forMessageDatabases(t, func(t *testing.T, s *SqlMessageStore) {
-		orig := editOriginal(&waE2E.Message{Conversation: proto.String("original")})
+		orig := groupReactionOriginal(t, s, &waE2E.Message{Conversation: proto.String("original")})
 		at := orig.Info.Timestamp.UnixMilli() + 1
 		add := standalone(orig, peer, "💛", at)
 		add.Info.PushName = "Friend"
@@ -134,7 +142,7 @@ func TestReactionsDirectionAndAliases(t *testing.T) {
 		require.NoError(t, err)
 		for _, group := range []bool{false, true} {
 			for _, mine := range []bool{false, true} {
-				orig := editOriginal(&waE2E.Message{AudioMessage: &waE2E.AudioMessage{PTT: proto.Bool(true)}})
+				orig := groupReactionOriginal(t, s, &waE2E.Message{AudioMessage: &waE2E.AudioMessage{PTT: proto.Bool(true)}})
 				if !group {
 					orig.Info.IsGroup, orig.Info.Chat = false, peer
 				}
@@ -173,7 +181,7 @@ func TestReactionsDirectionAndAliases(t *testing.T) {
 
 func TestReactionsAddOnAndEncryption(t *testing.T) {
 	forMessageDatabases(t, func(t *testing.T, s *SqlMessageStore) {
-		orig := editOriginal(&waE2E.Message{StickerMessage: &waE2E.StickerMessage{}})
+		orig := groupReactionOriginal(t, s, &waE2E.Message{StickerMessage: &waE2E.StickerMessage{}})
 		at := orig.Info.Timestamp.UnixMilli() + 1
 		synced := snapshot(orig, peer, "🌷", at)
 		action := standalone(orig, peer, "🌹", at+1)
@@ -198,7 +206,7 @@ func TestReactionsAddOnAndEncryption(t *testing.T) {
 
 func TestReactionsConcurrentSnapshots(t *testing.T) {
 	forMessageDatabases(t, func(t *testing.T, s *SqlMessageStore) {
-		orig := editOriginal(&waE2E.Message{Conversation: proto.String("ordinary")})
+		orig := groupReactionOriginal(t, s, &waE2E.Message{Conversation: proto.String("ordinary")})
 		require.NoError(t, s.UpsertOneMessage(orig))
 		var group sync.WaitGroup
 		results := make(chan error, 12)

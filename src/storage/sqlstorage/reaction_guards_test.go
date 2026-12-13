@@ -23,7 +23,7 @@ import (
 
 func TestReactionsExplicitAliasesAndEditSnapshot(t *testing.T) {
 	forMessageDatabases(t, func(t *testing.T, s *SqlMessageStore) {
-		orig := editOriginal(&waE2E.Message{Conversation: proto.String("original")})
+		orig := groupReactionOriginal(t, s, &waE2E.Message{Conversation: proto.String("original")})
 		at := orig.Info.Timestamp.UnixMilli() + 5
 		require.NoError(t, s.UpsertOneMessage(snapshot(orig, peer, "🧡", at)))
 		lid := types.NewJID("90080", types.HiddenUserServer)
@@ -69,7 +69,7 @@ func TestReactionsRejectUnsupportedAndCrossChat(t *testing.T) {
 				m.Message.Message = &waE2E.Message{LocationMessage: &waE2E.LocationMessage{}}
 			},
 		} {
-			orig := editOriginal(&waE2E.Message{Conversation: proto.String("private")})
+			orig := groupReactionOriginal(t, s, &waE2E.Message{Conversation: proto.String("private")})
 			change(orig)
 			require.NoError(t, s.UpsertOneMessage(orig))
 			_, err := s.GetMessageReactions(context.Background(), reactionSession, orig.Info.Chat, orig.Info.ID, 0, 1)
@@ -92,7 +92,7 @@ func TestReactionsRejectUnsupportedAndCrossChat(t *testing.T) {
 
 func TestReactionsLookupUsesIndexAndRetainedRows(t *testing.T) {
 	forMessageDatabases(t, func(t *testing.T, s *SqlMessageStore) {
-		orig := editOriginal(&waE2E.Message{Conversation: proto.String("retained")})
+		orig := groupReactionOriginal(t, s, &waE2E.Message{Conversation: proto.String("retained")})
 		action := standalone(orig, peer, "📚", orig.Info.Timestamp.UnixMilli()+2)
 		_, err := s.db.Exec("DROP INDEX gows_reaction_frame_target_idx")
 		require.NoError(t, err)
@@ -129,7 +129,7 @@ func TestReactionsSQLRoundTripsBounded(t *testing.T) {
 	s := c.NewMessageStorage()
 	var messages []*storage.StoredMessage
 	for i := 0; i < 100; i++ {
-		orig := editOriginal(&waE2E.Message{Conversation: proto.String("indexed")})
+		orig := groupReactionOriginal(t, s, &waE2E.Message{Conversation: proto.String("indexed")})
 		require.NoError(t, s.UpsertOneMessage(orig))
 		require.NoError(t, s.UpsertOneMessage(standalone(orig, peer, "🙌", orig.Info.Timestamp.UnixMilli()+1)))
 		messages = append(messages, orig)
@@ -158,7 +158,7 @@ func TestReactionsSQLRoundTripsBounded(t *testing.T) {
 
 func TestReactionsOnlyUseProviderNamesAndStayDeviceScoped(t *testing.T) {
 	forMessageDatabases(t, func(t *testing.T, s *SqlMessageStore) {
-		orig := editOriginal(&waE2E.Message{Conversation: proto.String("contact fixture")})
+		orig := groupReactionOriginal(t, s, &waE2E.Message{Conversation: proto.String("contact fixture")})
 		require.NoError(t, s.UpsertOneMessage(snapshot(orig, peer, "📚", orig.Info.Timestamp.UnixMilli()+1)))
 		session := reactionSession
 		session.Owner.Device = 89
@@ -200,7 +200,7 @@ func TestReactionsOnlyUseProviderNamesAndStayDeviceScoped(t *testing.T) {
 
 func TestReactionsIncompleteActorCannotSupplyOwnState(t *testing.T) {
 	forMessageDatabases(t, func(t *testing.T, s *SqlMessageStore) {
-		orig := editOriginal(&waE2E.Message{Conversation: proto.String("fixture")})
+		orig := groupReactionOriginal(t, s, &waE2E.Message{Conversation: proto.String("fixture")})
 		require.NoError(t, s.UpsertOneMessage(orig))
 		m := standalone(orig, reactionSession.Owner, "👍", orig.Info.Timestamp.UnixMilli()+1)
 		m.Info.Sender = types.EmptyJID
@@ -223,7 +223,7 @@ func TestReactionsMaintenanceFreshness(t *testing.T) {
 	require.NoError(t, h.Connect(ctx))
 	require.NoError(t, h.OfflineComplete(ctx))
 	insert := func(stamp time.Time) *storage.StoredMessage {
-		m := editOriginal(&waE2E.Message{Conversation: proto.String("fixture")})
+		m := groupReactionOriginal(t, s, &waE2E.Message{Conversation: proto.String("fixture")})
 		m.Info.Timestamp = stamp
 		writes, err := h.BeginMessage(ctx, m.Message)
 		require.NoError(t, err)
@@ -276,7 +276,7 @@ func TestReactionsUncertainAddOnsSuppressStaleEvidence(t *testing.T) {
 			func(a *waWeb.MessageAddOn) { a.MessageAddOn.ReactionMessage.Text = proto.String(" ") },
 			func(a *waWeb.MessageAddOn) { a.MessageAddOn.EncReactionMessage = &waE2E.EncReactionMessage{} },
 		} {
-			orig := editOriginal(&waE2E.Message{Conversation: proto.String("fixture")})
+			orig := groupReactionOriginal(t, s, &waE2E.Message{Conversation: proto.String("fixture")})
 			at := orig.Info.Timestamp.UnixMilli() + 1
 			m := snapshot(orig, peer, "😁", at)
 			r := standalone(orig, peer, "👍", at+1)
