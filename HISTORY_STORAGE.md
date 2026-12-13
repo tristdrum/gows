@@ -54,12 +54,18 @@ offset and limit (default 50, maximum 100). It checks the linked device,
 ordinary chat, sender, direction and supported original content, then returns
 the original plus one actor page and a revision over the full projected set.
 Callers must bind continuation to the same session, chat, original and revision.
-Device-scoped contact names are resolved for the selected page. No request
-downloads history, emits receipts or alters unread counts.
+Use the reaction's provider display name first and the linked device's
+provider push name when missing. Never read saved contact labels under
+`chats:read`. No request downloads history, emits receipts or alters unread counts.
 
-GOWS indexes standalone reaction target IDs on non-real rows. The expression
-index is additive and leaves `gows_migrations` unchanged for rollback. The
-first startup builds it over retained history. The old image can keep writing
+Where stored group metadata identifies both `IsAnnounce` and
+`IsDefaultSubGroup`, the community announcement group is excluded.
+Admin-only groups remain eligible.
+
+GOWS indexes structured standalone reaction target IDs regardless of the
+legacy `is_real` bit. The expression index is additive and leaves
+`gows_migrations` unchanged for rollback. The first startup builds it over
+retained history. The old image can keep writing
 rows, but lacks the new duplicate protection. Roll back consumers with GOWS.
 Ordinary bodies are never rewritten to apply a standalone reaction. During
 an existing duplicate or edit CAS, private `MinReactionHistory` retains synced
@@ -72,10 +78,14 @@ aliases. Per actor the latest sender timestamp wins, including blank removals.
 At an equal timestamp removal wins and conflicting non-empty values remain
 unknown. Reaction event persistence completes before the send returns.
 Reads check the session's storage and sync ledger in the same SQL snapshot.
+Pending writes withhold owner certainty. Historical storage faults apply to
+originals predating the durable `storage_gap_before` boundary. A later
+diagnostic cannot clear that boundary. The separate ordinary activity
+ledger's untracked flag does not determine reaction coverage.
 
 `available_synced_history` covers only retained evidence. Unsupported sources
 have `unavailable` coverage in batches and no detail result. Encrypted,
-ambiguous, unsettled or excessive evidence yields `partial` coverage.
+time-limited, ambiguous, unsettled or excessive evidence yields `partial` coverage.
 Batch queries select at most 100 originals and 8,192 standalone actions plus
 one overflow sentinel. An overflow withholds counts for the entire batch.
 Incomplete totals count verified observations only. A zero with incomplete

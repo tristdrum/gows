@@ -94,8 +94,7 @@ func (h *SQLMaintenanceHistoryStore) FinishMessage(ctx context.Context, writes [
 		}
 		s.Pending--
 		if storeErr != nil {
-			s.Fault = "storage_failed"
-			s.Since = time.Now().Unix() + 1
+			s.recordFault("storage_failed")
 		}
 		return nil
 	})

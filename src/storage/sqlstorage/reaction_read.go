@@ -47,7 +47,10 @@ func (c *GContainer) installReactionIndex() error {
 			return err
 		}
 	}
-	_, err := c.db.Exec(`CREATE INDEX IF NOT EXISTS gows_reaction_target_idx ON gows_messages ((` + reactionTargetExpr(c.dialect) + `)) WHERE is_real=false`)
+	// Migration 003 marked pre-existing rows real. The reaction's own
+	// structural key must be indexed independently of that legacy bit.
+	expr := reactionTargetExpr(c.dialect)
+	_, err := c.db.Exec(`CREATE INDEX IF NOT EXISTS gows_reaction_frame_target_idx ON gows_messages ((` + expr + `)) WHERE (` + expr + `) IS NOT NULL`)
 	return err
 }
 
@@ -103,6 +106,7 @@ func (s SqlMessageStore) projectReactions(ctx context.Context, session storage.R
 		return nil, err
 	}
 	defer tx.Rollback()
+	var state maintenanceState
 	if session.CheckMaintenance {
 		var raw string
 		var pendingHistory bool
@@ -110,17 +114,18 @@ func (s SqlMessageStore) projectReactions(ctx context.Context, session storage.R
 			FROM gows_maintenance_state WHERE id=1`).Scan(&raw, &pendingHistory); err != nil {
 			return nil, err
 		}
-		var state maintenanceState
 		if err := json.Unmarshal([]byte(raw), &state); err != nil {
 			return nil, err
 		}
 		// A read must use the same SQL snapshot as the persistence ledger.
 		// Registration precedes async writes, including linked-device history.
-		session.Unsettled = session.Unsettled || !state.Connected || !state.Offline || state.Pending > 0 || pendingHistory ||
-			state.Fault == "storage_interrupted" || state.Fault == "storage_failed"
+		session.Unsettled = session.Unsettled || !state.Connected || !state.Offline || state.Pending > 0 || pendingHistory
 	}
 	targets, err := readReactionTargets(ctx, tx, ids)
 	if err != nil {
+		return nil, err
+	}
+	if err = excludeAnnouncementGroups(ctx, tx, targets); err != nil {
 		return nil, err
 	}
 	if err = readReactionEvents(ctx, tx, ids, targets); err != nil {
@@ -140,7 +145,14 @@ func (s SqlMessageStore) projectReactions(ctx context.Context, session storage.R
 			continue
 		}
 		actors := source.withSourceAliases(nil, t.evidence)
-		t.original.MinReactions = actors.summary(session, t, offset, limit)
+		current := session
+		// Ordinary activity tracking (including untracked writes) cannot
+		// establish reaction coverage. Storage faults can outlive reconnect
+		// but cannot have lost actions on originals sent after the gap.
+		if state.StorageGapBefore > 0 && t.original.Info.Timestamp.Unix() < state.StorageGapBefore {
+			current.Unsettled = true
+		}
+		t.original.MinReactions = actors.summary(current, t, offset, limit)
 		if limit > 0 {
 			if err := readReactionNames(ctx, tx, session.Owner, t.original.MinReactions.Actors); err != nil {
 				return nil, err
@@ -186,7 +198,7 @@ func readReactionTargets(ctx context.Context, tx *sqlx.Tx, ids []string) (map[st
 func reactionEventsQuery(dialect string, ids []string) (string, []any) {
 	target := reactionTargetExpr(dialect)
 	expr, args := buildInExpression(target, ids)
-	return fmt.Sprintf("SELECT %s,id,jid,from_me,data FROM gows_messages WHERE is_real=false AND %s LIMIT %d", target, expr, maxReactionEvidence+1), args
+	return fmt.Sprintf("SELECT %s,id,jid,from_me,data FROM gows_messages WHERE (%s) IS NOT NULL AND %s LIMIT %d", target, target, expr, maxReactionEvidence+1), args
 }
 
 func readReactionEvents(ctx context.Context, tx *sqlx.Tx, ids []string, targets map[string]*reactionTarget) error {
@@ -218,7 +230,7 @@ func readReactionEvents(ctx context.Context, tx *sqlx.Tx, ids []string, targets 
 			continue
 		}
 		var m storage.StoredMessage
-		if messageMapper.Unmarshal(data, &m) != nil || m.Info.ID != id || m.Info.Chat.String() != jid || m.Info.IsFromMe != mine || id == target {
+		if messageMapper.Unmarshal(data, &m) != nil || m.Info.ID != id || m.Info.Chat.String() != jid || m.Info.IsFromMe != mine || id == target || storage.IsRealMessage(m.Message) {
 			t.evidence = append(t.evidence, reactionEvidence{Unknown: true})
 			continue
 		}
@@ -227,18 +239,20 @@ func readReactionEvents(ctx context.Context, tx *sqlx.Tx, ids []string, targets 
 	return rows.Err()
 }
 
-// Contact names are a local display aid, independent of the provider revision.
-// Look up only the verified actors on this page in the linked device's book.
+// chats:read may expose provider push names only. Keep the reaction's own
+// display name first and never read the user's private address-book labels.
 func readReactionNames(ctx context.Context, tx *sqlx.Tx, owner types.JID, actors []storage.ReactionActor) error {
-	if len(actors) == 0 {
+	ids := make([]string, 0, len(actors))
+	for _, a := range actors {
+		if a.Name == nil {
+			ids = append(ids, a.ActorID)
+		}
+	}
+	if len(ids) == 0 {
 		return nil
 	}
-	ids := make([]string, len(actors))
-	for i, a := range actors {
-		ids[i] = a.ActorID
-	}
 	expr, args := buildInExpression("their_jid", ids)
-	rows, err := tx.QueryContext(ctx, tx.Rebind(`SELECT their_jid,COALESCE(NULLIF(full_name,''),NULLIF(push_name,''),first_name,'')
+	rows, err := tx.QueryContext(ctx, tx.Rebind(`SELECT their_jid,COALESCE(push_name,'')
 		FROM whatsmeow_contacts WHERE `+expr+" AND our_jid=?"), append(args, owner.String())...)
 	if err != nil {
 		return err
@@ -261,4 +275,45 @@ func readReactionNames(ctx context.Context, tx *sqlx.Tx, owner types.JID, actors
 		}
 	}
 	return nil
+}
+
+// WhatsMeow identifies a community announcement group by both flags.
+// An ordinary admin-only group has IsAnnounce alone and remains eligible.
+func excludeAnnouncementGroups(ctx context.Context, tx *sqlx.Tx, targets map[string]*reactionTarget) error {
+	groups := make(map[string][]string)
+	for id, t := range targets {
+		if i := t.original.Info; i.IsGroup {
+			groups[i.Chat.String()] = append(groups[i.Chat.String()], id)
+		}
+	}
+	if len(groups) == 0 {
+		return nil
+	}
+	jids := make([]string, 0, len(groups))
+	for jid := range groups {
+		jids = append(jids, jid)
+	}
+	expr, args := buildInExpression("id", jids)
+	rows, err := tx.QueryContext(ctx, tx.Rebind("SELECT id,data FROM gows_groups WHERE "+expr), args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var raw []byte
+		if err = rows.Scan(&id, &raw); err != nil {
+			return err
+		}
+		var info struct {
+			JID                           types.JID
+			IsAnnounce, IsDefaultSubGroup bool
+		}
+		if json.Unmarshal(raw, &info) != nil || info.JID.String() != id || info.IsAnnounce && info.IsDefaultSubGroup {
+			for _, target := range groups[id] {
+				delete(targets, target)
+			}
+		}
+	}
+	return rows.Err()
 }

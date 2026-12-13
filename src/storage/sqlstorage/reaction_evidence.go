@@ -30,9 +30,19 @@ func (e *reactionEvidence) target(key *waCommon.MessageKey, id string) {
 	}
 }
 
+// A timed add-on may no longer apply even when the original is retained.
+// Only parent-dependent expiry can be proved by the original's presence.
+func uncertainExpiry(duration uint32, expiry *waE2E.MessageContextInfo_MessageAddonExpiryType) bool {
+	return duration != 0 || expiry != nil && *expiry != waE2E.MessageContextInfo_DEPENDENT_ON_PARENT
+}
+
 func (e *reactionEvidence) content(msg *waE2E.Message, id string) {
 	r := msg.GetReactionMessage()
 	if r == nil || msg.GetEncReactionMessage() != nil {
+		e.Unknown = true
+		return
+	}
+	if c := msg.GetMessageContextInfo(); c != nil && uncertainExpiry(c.GetMessageAddOnDurationInSecs(), c.MessageAddOnExpiryType) {
 		e.Unknown = true
 		return
 	}
@@ -85,7 +95,11 @@ func syncedEvidence(m *storage.StoredMessage) []reactionEvidence {
 			continue
 		}
 		e := syncedActor(a.GetMessageAddOnKey(), m)
-		e.content(msg, m.Info.ID)
+		if c := a.GetAddOnContextInfo(); c != nil && uncertainExpiry(c.GetMessageAddOnDurationInSecs(), c.MessageAddOnExpiryType) {
+			e.Unknown = true
+		} else {
+			e.content(msg, m.Info.ID)
+		}
 		if e.At == 0 {
 			e.At = a.GetSenderTimestampMS()
 		}
@@ -117,9 +131,13 @@ func retainedReactions(data []byte) ([]reactionEvidence, error) {
 	return row.MinReactionHistory, err
 }
 
-func keepSyncedReactions(data, prior []byte, accepted, other *storage.StoredMessage) ([]byte, error) {
+func keepSyncedReactions(data, prior []byte, accepted, current, incoming *storage.StoredMessage) ([]byte, error) {
 	if !accepted.IsReal {
 		return data, nil
+	}
+	other := current
+	if accepted == current {
+		other = incoming
 	}
 	records, err := retainedReactions(prior)
 	if err != nil {
@@ -129,9 +147,13 @@ func keepSyncedReactions(data, prior []byte, accepted, other *storage.StoredMess
 	if len(records)+len(more) == 0 {
 		return data, nil
 	}
-	if len(more) > 0 && (accepted.Info.Chat.ToNonAD() != other.Info.Chat.ToNonAD() || accepted.Info.IsFromMe != other.Info.IsFromMe ||
+	if (len(more) > 0 || accepted != current) && (accepted.Info.Chat.ToNonAD() != other.Info.Chat.ToNonAD() || accepted.Info.IsFromMe != other.Info.IsFromMe ||
 		accepted.Info.IsGroup != other.Info.IsGroup || !sameSender(accepted.Info.Sender, other.Info.Sender, other.Info.SenderAlt) && !sameSender(accepted.Info.SenderAlt, other.Info.Sender, other.Info.SenderAlt)) {
-		// Never attribute another original's snapshot to this message.
+		// Both the previous snapshot and retained records belong to the
+		// previous original. A reused component ID cannot carry them over.
+		if accepted != current {
+			records = nil
+		}
 		more = []reactionEvidence{{Unknown: true}}
 	}
 	seen := make(map[reactionEvidence]bool)

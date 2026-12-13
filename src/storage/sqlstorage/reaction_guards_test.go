@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.mau.fi/whatsmeow/proto/waAdv"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -54,6 +55,9 @@ func TestReactionsRejectUnsupportedAndCrossChat(t *testing.T) {
 				m.Message.Message = &waE2E.Message{ImageMessage: &waE2E.ImageMessage{ViewOnce: proto.Bool(true)}}
 			},
 			func(m *storage.StoredMessage) {
+				m.Message.Message = &waE2E.Message{PtvMessage: &waE2E.VideoMessage{ViewOnce: proto.Bool(true)}}
+			},
+			func(m *storage.StoredMessage) {
 				m.Info.Chat = types.NewJID("111", types.NewsletterServer)
 				m.Info.IsGroup = false
 			},
@@ -90,7 +94,7 @@ func TestReactionsLookupUsesIndexAndRetainedRows(t *testing.T) {
 	forMessageDatabases(t, func(t *testing.T, s *SqlMessageStore) {
 		orig := editOriginal(&waE2E.Message{Conversation: proto.String("retained")})
 		action := standalone(orig, peer, "📚", orig.Info.Timestamp.UnixMilli()+2)
-		_, err := s.db.Exec("DROP INDEX gows_reaction_target_idx")
+		_, err := s.db.Exec("DROP INDEX gows_reaction_frame_target_idx")
 		require.NoError(t, err)
 		require.NoError(t, s.UpsertOneMessage(orig))
 		require.NoError(t, s.UpsertOneMessage(action))
@@ -107,11 +111,11 @@ func TestReactionsLookupUsesIndexAndRetainedRows(t *testing.T) {
 			require.NoError(t, err)
 			var lines []string
 			require.NoError(t, tx.Select(&lines, "EXPLAIN "+tx.Rebind(query), args...))
-			require.Contains(t, fmt.Sprint(lines), "gows_reaction_target_idx")
+			require.Contains(t, fmt.Sprint(lines), "gows_reaction_frame_target_idx")
 		} else {
 			var plan []struct{ Detail string }
 			require.NoError(t, tx.Unsafe().Select(&plan, "EXPLAIN QUERY PLAN "+query, args...))
-			require.Contains(t, fmt.Sprint(plan), "SEARCH gows_messages USING INDEX gows_reaction_target_idx")
+			require.Contains(t, fmt.Sprint(plan), "SEARCH gows_messages USING INDEX gows_reaction_frame_target_idx")
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -145,21 +149,21 @@ func TestReactionsSQLRoundTripsBounded(t *testing.T) {
 	for _, limit := range []int{1, 25, 100} {
 		queries.Store(0)
 		require.NoError(t, s.AddReactionSummaries(context.Background(), reactionSession, messages[:limit]))
-		require.Equal(t, int64(2), queries.Load())
+		require.Equal(t, int64(3), queries.Load(), "originals, group metadata and reaction evidence")
 		for _, m := range messages[:limit] {
 			require.Equal(t, 1, m.MinReactions.Total)
 		}
 	}
 }
 
-func TestReactionsNamesStayDeviceScoped(t *testing.T) {
+func TestReactionsOnlyUseProviderNamesAndStayDeviceScoped(t *testing.T) {
 	forMessageDatabases(t, func(t *testing.T, s *SqlMessageStore) {
 		orig := editOriginal(&waE2E.Message{Conversation: proto.String("contact fixture")})
 		require.NoError(t, s.UpsertOneMessage(snapshot(orig, peer, "📚", orig.Info.Timestamp.UnixMilli()+1)))
 		session := reactionSession
 		session.Owner.Device = 89
 		container := sqlstore.NewWithDB(s.db.DB, s.db.DriverName(), waLog.Noop)
-		for i, name := range []string{"Different device", "Local contact"} {
+		for i, name := range []string{"Different device", "Provider display name"} {
 			device := container.NewDevice()
 			owner := session.Owner
 			owner.Device -= uint16(1 - i)
@@ -170,14 +174,25 @@ func TestReactionsNamesStayDeviceScoped(t *testing.T) {
 				_, err := s.db.Exec("DELETE FROM whatsmeow_device WHERE jid=$1", owner.String())
 				require.NoError(t, err)
 			})
-			_, err := s.db.Exec("INSERT INTO whatsmeow_contacts(our_jid,their_jid,full_name) VALUES($1,$2,$3)", owner.String(), peer.String(), name)
+			readName := func() *string {
+				m, err := s.GetMessageReactions(context.Background(), session, orig.Info.Chat, orig.Info.ID, 0, 10)
+				require.NoError(t, err)
+				require.Len(t, m.MinReactions.Actors, 1)
+				return m.MinReactions.Actors[0].Name
+			}
+			_, err := s.db.Exec("INSERT INTO whatsmeow_contacts(our_jid,their_jid,full_name,first_name) VALUES($1,$2,'private full label','private first label')", owner.String(), peer.String())
 			require.NoError(t, err)
-			m, err := s.GetMessageReactions(context.Background(), session, orig.Info.Chat, orig.Info.ID, 0, 10)
+			require.Nil(t, readName(), "chats:read must not reveal saved address-book labels")
+			_, err = s.db.Exec("UPDATE whatsmeow_contacts SET push_name=$1 WHERE our_jid=$2 AND their_jid=$3", name, owner.String(), peer.String())
 			require.NoError(t, err)
 			if i == 0 {
-				require.Nil(t, m.MinReactions.Actors[0].Name)
+				require.Nil(t, readName())
 			} else {
-				require.Equal(t, &name, m.MinReactions.Actors[0].Name)
+				require.Equal(t, &name, readName())
+				event := standalone(orig, peer, "📖", orig.Info.Timestamp.UnixMilli()+2)
+				event.Info.PushName = "Reaction display name"
+				require.NoError(t, s.UpsertOneMessage(event))
+				require.Equal(t, &event.Info.PushName, readName())
 			}
 		}
 	})
@@ -194,5 +209,86 @@ func TestReactionsIncompleteActorCannotSupplyOwnState(t *testing.T) {
 		require.False(t, r.OwnKnown)
 		require.Equal(t, "partial", r.Coverage)
 		require.Nil(t, r.MyReaction)
+	})
+}
+
+func TestReactionsMaintenanceFreshness(t *testing.T) {
+	c := newMaintenanceTestContainer(t)
+	ctx := context.Background()
+	h, err := c.NewMaintenanceHistoryStorage(ctx)
+	require.NoError(t, err)
+	s := c.NewMessageStorage()
+	session := reactionSession
+	session.CheckMaintenance = true
+	require.NoError(t, h.Connect(ctx))
+	require.NoError(t, h.OfflineComplete(ctx))
+	insert := func(stamp time.Time) *storage.StoredMessage {
+		m := editOriginal(&waE2E.Message{Conversation: proto.String("fixture")})
+		m.Info.Timestamp = stamp
+		writes, err := h.BeginMessage(ctx, m.Message)
+		require.NoError(t, err)
+		require.NoError(t, s.UpsertOneMessage(m))
+		require.NoError(t, h.FinishMessage(ctx, writes, nil))
+		return m
+	}
+	known := func(m *storage.StoredMessage) bool {
+		msg, err := s.GetMessageReactions(ctx, session, m.Info.Chat, m.Info.ID, 0, 1)
+		require.NoError(t, err)
+		return msg.MinReactions.OwnKnown
+	}
+	stamp := time.Now().UTC().Truncate(time.Second)
+	old := insert(stamp.Add(-10 * time.Minute))
+	require.True(t, known(old))
+	require.NoError(t, h.Fail(ctx, "storage_failed"))
+	require.False(t, known(old))
+	fresh := insert(stamp.Add(time.Minute))
+	require.True(t, known(fresh), "old storage faults must not hide later originals")
+	require.NoError(t, h.Begin(ctx))
+	require.False(t, known(fresh))
+	require.NoError(t, h.Finish(ctx, nil))
+	require.True(t, known(fresh))
+	require.NoError(t, h.Disconnect(ctx))
+	require.False(t, known(fresh))
+	require.NoError(t, h.Connect(ctx))
+	require.False(t, known(fresh))
+	require.NoError(t, h.OfflineComplete(ctx))
+	require.True(t, known(fresh))
+	require.NoError(t, s.UpsertOneMessage(standalone(fresh, peer, "👍", stamp.Add(time.Minute).UnixMilli()+1)))
+	require.True(t, known(fresh), "ordinary maintenance tracking does not establish reaction coverage")
+	require.NoError(t, h.Fail(ctx, "untracked_mutation"))
+	require.False(t, known(old), "a later unrelated fault cannot erase the earlier storage gap")
+	require.True(t, known(fresh))
+}
+
+func TestReactionsUncertainAddOnsSuppressStaleEvidence(t *testing.T) {
+	forMessageDatabases(t, func(t *testing.T, s *SqlMessageStore) {
+		for _, mutate := range []func(*waWeb.MessageAddOn){
+			func(a *waWeb.MessageAddOn) {
+				a.AddOnContextInfo = &waWeb.MessageAddOnContextInfo{MessageAddOnDurationInSecs: proto.Uint32(60)}
+			},
+			func(a *waWeb.MessageAddOn) {
+				a.MessageAddOn.MessageContextInfo = &waE2E.MessageContextInfo{MessageAddOnDurationInSecs: proto.Uint32(1)}
+			},
+			func(a *waWeb.MessageAddOn) {
+				a.AddOnContextInfo = &waWeb.MessageAddOnContextInfo{MessageAddOnExpiryType: waE2E.MessageContextInfo_STATIC.Enum()}
+			},
+			func(a *waWeb.MessageAddOn) { a.MessageAddOn.ReactionMessage.Text = nil },
+			func(a *waWeb.MessageAddOn) { a.MessageAddOn.ReactionMessage.Text = proto.String(" ") },
+			func(a *waWeb.MessageAddOn) { a.MessageAddOn.EncReactionMessage = &waE2E.EncReactionMessage{} },
+		} {
+			orig := editOriginal(&waE2E.Message{Conversation: proto.String("fixture")})
+			at := orig.Info.Timestamp.UnixMilli() + 1
+			m := snapshot(orig, peer, "😁", at)
+			r := standalone(orig, peer, "👍", at+1)
+			add := &waWeb.MessageAddOn{MessageAddOnType: waWeb.MessageAddOn_REACTION.Enum(), MessageAddOn: r.Message.Message, MessageAddOnKey: reactionKey(orig.Info.Chat, r.Info.ID, false, peer)}
+			mutate(add)
+			m.SourceWebMsg.MessageAddOns = []*waWeb.MessageAddOn{add}
+			require.NoError(t, s.UpsertOneMessage(m))
+			require.NoError(t, s.UpsertOneMessage(orig))
+			page := readDetail(t, s, orig)
+			require.Equal(t, "partial", page.Coverage)
+			require.Empty(t, page.Actors)
+			require.False(t, page.OwnKnown)
+		}
 	})
 }

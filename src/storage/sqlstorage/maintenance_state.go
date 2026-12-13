@@ -34,12 +34,13 @@ func (h *SQLMaintenanceHistoryStore) PersistenceUncertain() bool {
 }
 
 type maintenanceState struct {
-	Epoch     string `json:"epoch"`
-	Since     int64  `json:"since"`
-	Connected bool   `json:"connected"`
-	Offline   bool   `json:"offline"`
-	Pending   int    `json:"pending"`
-	Fault     string `json:"fault,omitempty"`
+	Epoch            string `json:"epoch"`
+	Since            int64  `json:"since"`
+	Connected        bool   `json:"connected"`
+	Offline          bool   `json:"offline"`
+	Pending          int    `json:"pending"`
+	Fault            string `json:"fault,omitempty"`
+	StorageGapBefore int64  `json:"storage_gap_before,omitempty"`
 }
 
 // Additive side tables deliberately leave gows_migrations at its existing
@@ -107,8 +108,7 @@ func (c *GContainer) NewMaintenanceHistoryStorage(ctx context.Context) (*SQLMain
 		s.Offline = false
 		if s.Pending > 0 {
 			needsSeed = true
-			s.Fault = "storage_interrupted"
-			s.Since = time.Now().Unix() + 1
+			s.recordFault("storage_interrupted")
 		}
 		s.Pending = 0
 		return nil
@@ -161,6 +161,10 @@ func (h *SQLMaintenanceHistoryStore) change(ctx context.Context, fn func(*sqlx.T
 	if err = json.Unmarshal([]byte(raw), &s); err != nil {
 		return err
 	}
+	// Preserve pre-upgrade evidence before another fault can replace it.
+	if s.StorageGapBefore == 0 && (s.Fault == "storage_failed" || s.Fault == "storage_interrupted") {
+		s.StorageGapBefore = s.Since
+	}
 	if err = fn(tx, &s); err != nil {
 		return err
 	}
@@ -202,8 +206,7 @@ func (h *SQLMaintenanceHistoryStore) Finish(ctx context.Context, storeErr error)
 		}
 		s.Pending--
 		if storeErr != nil {
-			s.Fault = "storage_failed"
-			s.Since = time.Now().Unix() + 1
+			s.recordFault("storage_failed")
 		}
 		return nil
 	})
@@ -219,8 +222,16 @@ func (h *SQLMaintenanceHistoryStore) InvalidateRestore(ctx context.Context) erro
 }
 func (h *SQLMaintenanceHistoryStore) Fail(ctx context.Context, reason string) error {
 	return h.change(ctx, func(tx *sqlx.Tx, s *maintenanceState) error {
-		s.Fault = reason
-		s.Since = time.Now().Unix() + 1
+		s.recordFault(reason)
 		return nil
 	})
+}
+
+// Keep the last storage gap independent of unrelated coverage diagnostics.
+func (s *maintenanceState) recordFault(reason string) {
+	s.Fault = reason
+	s.Since = time.Now().Unix() + 1
+	if reason == "storage_failed" || reason == "storage_interrupted" {
+		s.StorageGapBefore = max(s.StorageGapBefore, s.Since)
+	}
 }

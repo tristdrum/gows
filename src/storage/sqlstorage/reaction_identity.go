@@ -126,7 +126,7 @@ func (a indexAliases) eligible(session storage.ReactionSession, m *storage.Store
 	msg := m.Message.Message
 	for _, c := range []*waE2E.Message{msg, m.RawMessage, m.SourceWebMsg.GetMessage()} {
 		if c.GetViewOnceMessage() != nil || c.GetViewOnceMessageV2() != nil || c.GetViewOnceMessageV2Extension() != nil ||
-			c.GetImageMessage().GetViewOnce() || c.GetVideoMessage().GetViewOnce() || c.GetAudioMessage().GetViewOnce() {
+			c.GetImageMessage().GetViewOnce() || c.GetVideoMessage().GetViewOnce() || c.GetPtvMessage().GetViewOnce() || c.GetAudioMessage().GetViewOnce() {
 			return false
 		}
 	}
@@ -156,7 +156,7 @@ func (a indexAliases) actor(session storage.ReactionSession, m *storage.StoredMe
 		e.Mine != (actor == owner) || !m.Info.IsGroup && !e.Mine && actor != chat || a.identity(e.Chat) != chat {
 		return "", false
 	}
-	if e.Unknown || e.At <= 0 || e.At > 9007199254740991 || len(e.Text) > 256 {
+	if e.Unknown || e.At <= 0 || e.At > 9007199254740991 || len(e.Text) > 256 || strings.TrimSpace(e.Text) != e.Text {
 		return actor, false
 	}
 	if e.HasTarget {
