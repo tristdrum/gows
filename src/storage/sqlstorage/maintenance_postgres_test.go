@@ -32,5 +32,11 @@ func newMaintenanceTestContainer(t *testing.T) *GContainer {
 	container, err := New("postgres", dsn, waLog.Noop)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, container.Close()) })
+	// Other storage suites reuse this disposable database without the
+	// maintenance ledger. Its JSON-aware trigger rejects malformed fixtures.
+	t.Cleanup(func() {
+		_, err := container.db.Exec("DROP TRIGGER IF EXISTS gows_maintenance_revision ON gows_messages")
+		require.NoError(t, err)
+	})
 	return container
 }
