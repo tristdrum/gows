@@ -74,8 +74,9 @@ func TestReactionsRejectUnsupportedAndCrossChat(t *testing.T) {
 			require.NoError(t, s.UpsertOneMessage(orig))
 			_, err := s.GetMessageReactions(context.Background(), reactionSession, orig.Info.Chat, orig.Info.ID, 0, 1)
 			require.ErrorIs(t, err, storage.ErrNotFound)
-			require.NoError(t, s.AddReactionSummaries(context.Background(), reactionSession, []*storage.StoredMessage{orig}))
-			require.Equal(t, "unavailable", orig.MinReactions.Coverage)
+			page := reactionPageForChat(t, s, orig.Info.Chat)
+			require.NotEmpty(t, page)
+			require.Equal(t, "unavailable", page[0].MinReactions.Coverage)
 		}
 		orig := editOriginal(&waE2E.Message{Conversation: proto.String("self")})
 		orig.Info.Chat = reactionSession.Owner
@@ -102,7 +103,7 @@ func TestReactionsLookupUsesIndexAndRetainedRows(t *testing.T) {
 		require.NoError(t, container.installReactionIndex())
 		require.NoError(t, container.installReactionIndex())
 		require.Equal(t, 1, readDetail(t, s, orig).Total)
-		query, args := reactionEventsQuery(s.db.DriverName(), []string{orig.Info.ID})
+		query, args := reactionEventsQuery(s.db.DriverName(), []string{orig.Info.ID}, maxReactionEvidence)
 		tx, err := s.db.Beginx()
 		require.NoError(t, err)
 		defer tx.Rollback()
@@ -127,12 +128,10 @@ func TestReactionsLookupUsesIndexAndRetainedRows(t *testing.T) {
 func TestReactionsSQLRoundTripsBounded(t *testing.T) {
 	c := newReadStateTestContainer(t)
 	s := c.NewMessageStorage()
-	var messages []*storage.StoredMessage
 	for i := 0; i < 100; i++ {
 		orig := groupReactionOriginal(t, s, &waE2E.Message{Conversation: proto.String("indexed")})
 		require.NoError(t, s.UpsertOneMessage(orig))
 		require.NoError(t, s.UpsertOneMessage(standalone(orig, peer, "🙌", orig.Info.Timestamp.UnixMilli()+1)))
-		messages = append(messages, orig)
 	}
 	var databases []struct {
 		Seq        int
@@ -148,9 +147,11 @@ func TestReactionsSQLRoundTripsBounded(t *testing.T) {
 	s.EntityRepository.db = sqlx.NewDb(db, "sqlite3")
 	for _, limit := range []int{1, 25, 100} {
 		queries.Store(0)
-		require.NoError(t, s.AddReactionSummaries(context.Background(), reactionSession, messages[:limit]))
+		messages, err := s.GetMessagesWithReactions(context.Background(), reactionSession, storage.MessageFilter{}, reactionPageOrder, storage.Pagination{Limit: uint64(limit)}, false)
+		require.NoError(t, err)
+		require.Len(t, messages, limit)
 		require.Equal(t, int64(3), queries.Load(), "originals, group metadata and reaction evidence")
-		for _, m := range messages[:limit] {
+		for _, m := range messages {
 			require.Equal(t, 1, m.MinReactions.Total)
 		}
 	}

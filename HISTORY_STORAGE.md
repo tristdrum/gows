@@ -49,6 +49,8 @@ storage continues to exclude Status; ordinary chat semantics above are unchanged
 ## Synced reactions
 
 `GetMessages.min_reactions` opts into per-original `MinReactions` summaries.
+Opt-in requests require an explicit page limit of 1 to 100. Ordinary history
+requests retain their existing limits.
 `GetMessageReactions` accepts the requested chat JID, original message ID,
 offset and limit (default 50, maximum 100). It checks the linked device,
 ordinary chat, sender, direction and supported original content, then returns
@@ -80,7 +82,10 @@ mappings, linked-device identities and explicit source alternates establish
 aliases. Per actor the latest sender timestamp wins, including blank removals.
 At an equal timestamp removal wins and conflicting non-empty values remain
 unknown. Reaction event persistence completes before the send returns.
-Reads check the session's storage and sync ledger in the same SQL snapshot.
+Opt-in pages use the ordinary history filters, sort and pagination. They
+select indexed identity and content together, decoding each original and
+its private retained evidence once. Originals, aliases, group checks, actions
+and the session ledger share one read-only SQL snapshot.
 Pending writes withhold owner certainty. Historical storage faults apply to
 originals predating the durable `storage_gap_before` boundary. A later
 diagnostic cannot clear that boundary. The separate ordinary activity
@@ -89,8 +94,10 @@ ledger's untracked flag does not determine reaction coverage.
 `available_synced_history` covers only retained evidence. Unsupported sources
 have `unavailable` coverage in batches and no detail result. Encrypted,
 time-limited, ambiguous, unsettled or excessive evidence yields `partial` coverage.
-Batch queries select at most 100 originals and 8,192 standalone actions plus
-one overflow sentinel. An overflow withholds counts for the entire batch.
+Action queries use batches of up to 100 target IDs. Embedded and standalone
+evidence share one budget of 8,192 entries per page plus an overflow sentinel.
+Overflow withholds counts for the whole page without additional lookups.
+An independent exact lookup has its own budget.
 Incomplete totals count verified observations only. A zero with incomplete
 coverage cannot prove an empty set. Never infer a no-op when `own_known` is
 false. Only explicit actor pages expose projected actor records. Consumers

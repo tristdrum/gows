@@ -107,12 +107,21 @@ func (f *MessageMapper) Marshal(msg *storage.StoredMessage) ([]byte, error) {
 }
 
 func (f *MessageMapper) Unmarshal(data []byte, msg *storage.StoredMessage) error {
-	// Use the messageTemp struct to reduce allocations
-	var temp messageTemp
+	return f.unmarshal(data, msg, nil)
+}
 
-	// Unmarshal into the temporary structure
-	temp.IsReal = true
-	if err := json.Unmarshal(data, &temp); err != nil {
+// The opt-in reader needs private retained evidence from the same payload.
+// Decode it in the original pass, never onto the RPC-visible StoredMessage.
+func (f *MessageMapper) unmarshal(data []byte, msg *storage.StoredMessage, history *reactionHistory) error {
+	temp := messageTemp{IsReal: true}
+	var dest any = &temp
+	if history != nil {
+		dest = &struct {
+			*messageTemp
+			MinReactionHistory *reactionHistory
+		}{&temp, history}
+	}
+	if err := json.Unmarshal(data, dest); err != nil {
 		return err
 	}
 

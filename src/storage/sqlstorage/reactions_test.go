@@ -123,7 +123,7 @@ func TestReactionsStorageReplayAndPaging(t *testing.T) {
 		require.Len(t, rows, 1)
 		require.Equal(t, "edited", rows[0].Message.Message.GetConversation())
 		require.Nil(t, rows[0].MinReactions)
-		require.NoError(t, s.AddReactionSummaries(context.Background(), reactionSession, rows))
+		rows = reactionPageForChat(t, s, orig.Info.Chat)
 		require.Equal(t, 1, rows[0].MinReactions.Total)
 		raw, err := json.Marshal(rows[0])
 		require.NoError(t, err)

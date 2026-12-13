@@ -50,7 +50,17 @@ func TestReactionRPCUsesOnlyVerifiedSessionAndOptIn(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, ordinary.Elements, 1)
 	require.NotContains(t, ordinary.Elements[0].Data, "MinReactions")
+	for _, limit := range []uint64{0, 101} {
+		request.Pagination.Limit = limit
+		_, err = server.GetMessages(ctx, request)
+		require.NoError(t, err, "legacy history accepts its existing limits")
+		request.MinReactions = true
+		_, err = server.GetMessages(ctx, request)
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		request.MinReactions = false
+	}
 	request.MinReactions = true
+	request.Pagination.Limit = 100
 	opted, err := server.GetMessages(ctx, request)
 	require.NoError(t, err)
 	require.Len(t, opted.Elements, 1)

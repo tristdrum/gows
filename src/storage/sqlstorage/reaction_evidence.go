@@ -3,6 +3,7 @@ package sqlstorage
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 
 	"github.com/devlikeapro/gows/storage"
 	"go.mau.fi/whatsmeow/proto/waCommon"
@@ -79,7 +80,18 @@ func syncedActor(key *waCommon.MessageKey, m *storage.StoredMessage) reactionEvi
 }
 
 func syncedEvidence(m *storage.StoredMessage) []reactionEvidence {
+	records, overflow := limitedSyncedEvidence(m, maxReactionEvidence)
+	if overflow {
+		return []reactionEvidence{{Unknown: true}}
+	}
+	return records
+}
+
+func limitedSyncedEvidence(m *storage.StoredMessage, limit int) ([]reactionEvidence, bool) {
 	src := m.SourceWebMsg
+	if len(src.GetReactions()) > limit {
+		return nil, true
+	}
 	var result []reactionEvidence
 	for _, r := range src.GetReactions() {
 		e := syncedActor(r.GetKey(), m)
@@ -93,6 +105,9 @@ func syncedEvidence(m *storage.StoredMessage) []reactionEvidence {
 		msg := a.GetMessageAddOn()
 		if a.GetMessageAddOnType() != waWeb.MessageAddOn_REACTION && msg.GetReactionMessage() == nil && msg.GetEncReactionMessage() == nil {
 			continue
+		}
+		if len(result) >= limit {
+			return nil, true
 		}
 		e := syncedActor(a.GetMessageAddOnKey(), m)
 		if c := a.GetAddOnContextInfo(); c != nil && uncertainExpiry(c.GetMessageAddOnDurationInSecs(), c.MessageAddOnExpiryType) {
@@ -112,23 +127,57 @@ func syncedEvidence(m *storage.StoredMessage) []reactionEvidence {
 		// ParseWebMessage assigns the conversation's chat to Info. A nested
 		// source key must still belong to the same original.
 		if k := src.GetKey(); k == nil || k.GetID() != m.Info.ID || k.FromMe == nil || k.GetFromMe() != m.Info.IsFromMe || k.GetRemoteJID() != m.Info.Chat.String() {
-			return []reactionEvidence{{Unknown: true}}
+			return []reactionEvidence{{Unknown: true}}, false
 		}
 	}
-	return result
+	return result, false
 }
 
 // Keep lost synced evidence inside the original row's existing CAS. The
 // private field travels with that row on delete and is never part of RPC JSON.
 const maxReactionEvidence = 8192
 
+// Decode the private array incrementally. The enclosing JSON is already
+// validated by encoding/json. A sentinel entry ends collection immediately.
+type reactionHistory struct {
+	limit    int
+	records  []reactionEvidence
+	overflow bool
+}
+
+func (h *reactionHistory) UnmarshalJSON(data []byte) error {
+	d := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := d.Token(); err != nil || tok != json.Delim('[') {
+		return errors.New("invalid retained reaction history")
+	}
+	for d.More() {
+		if len(h.records) >= h.limit {
+			h.overflow = true
+			h.records = nil
+			return nil
+		}
+		var e reactionEvidence
+		if err := d.Decode(&e); err != nil {
+			return err
+		}
+		h.records = append(h.records, e)
+	}
+	return nil
+}
+
 func retainedReactions(data []byte) ([]reactionEvidence, error) {
 	if !bytes.Contains(data, []byte(`"MinReactionHistory"`)) {
 		return nil, nil
 	}
-	var row struct{ MinReactionHistory []reactionEvidence }
-	err := json.Unmarshal(data, &row)
-	return row.MinReactionHistory, err
+	var row struct{ MinReactionHistory reactionHistory }
+	row.MinReactionHistory.limit = maxReactionEvidence
+	if err := json.Unmarshal(data, &row); err != nil {
+		return nil, err
+	}
+	if row.MinReactionHistory.overflow {
+		return []reactionEvidence{{Unknown: true}}, nil
+	}
+	return row.MinReactionHistory.records, nil
 }
 
 func keepSyncedReactions(data, prior []byte, accepted, current, incoming *storage.StoredMessage) ([]byte, error) {

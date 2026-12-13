@@ -106,7 +106,7 @@ func (kv *EntityRepository[Entity]) Retrieve(sql sq.SelectBuilder, pagination st
 	return kv.RetrieveContext(context.Background(), sql, pagination, sort)
 }
 
-func (kv *EntityRepository[Entity]) RetrieveContext(ctx context.Context, sql sq.SelectBuilder, pagination storage.Pagination, sort []storage.Sort) (entities []*Entity, err error) {
+func pageQuery(sql sq.SelectBuilder, pagination storage.Pagination, sort []storage.Sort) (string, []any, error) {
 	if pagination.Limit > 0 {
 		sql = sql.Limit(pagination.Limit)
 	}
@@ -116,7 +116,11 @@ func (kv *EntityRepository[Entity]) RetrieveContext(ctx context.Context, sql sq.
 	for _, s := range sort {
 		sql = sql.OrderByClause(s.Field + " " + string(s.Order))
 	}
-	query, args, err := sql.ToSql()
+	return sql.ToSql()
+}
+
+func (kv *EntityRepository[Entity]) RetrieveContext(ctx context.Context, sql sq.SelectBuilder, pagination storage.Pagination, sort []storage.Sort) (entities []*Entity, err error) {
+	query, args, err := pageQuery(sql, pagination, sort)
 	if err != nil {
 		return nil, err
 	}

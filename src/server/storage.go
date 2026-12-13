@@ -7,6 +7,8 @@ import (
 	__ "github.com/devlikeapro/gows/proto"
 	"github.com/devlikeapro/gows/storage"
 	"go.mau.fi/whatsmeow/types"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func (s *Server) GetMessageById(ctx context.Context, req *__.EntityByIdRequest) (*__.Json, error) {
@@ -27,6 +29,9 @@ func (s *Server) GetMessageById(ctx context.Context, req *__.EntityByIdRequest) 
 }
 
 func (s *Server) GetMessages(ctx context.Context, req *__.GetMessagesRequest) (*__.JsonList, error) {
+	if req.GetMinReactions() && (req.GetPagination().GetLimit() < 1 || req.GetPagination().GetLimit() > storage.MaxReactionPage) {
+		return nil, status.Error(codes.InvalidArgument, "Reaction history requires a limit of 1 to 100")
+	}
 	cli, err := s.Sm.Get(req.GetSession().GetId())
 	if err != nil {
 		return nil, err
@@ -49,7 +54,10 @@ func (s *Server) GetMessages(ctx context.Context, req *__.GetMessagesRequest) (*
 		merge = req.GetMerge().Value
 	}
 	var messages []*storage.StoredMessage
-	if contextual, ok := cli.Storage.Messages.(storage.ContextMessageStorage); ok {
+	reader, hasReader := cli.Storage.Messages.(storage.ReactionReader)
+	if req.GetMinReactions() && hasReader {
+		messages, err = reader.GetMessagesWithReactions(ctx, reactionSession(cli), *filters, sort, pagination, merge)
+	} else if contextual, ok := cli.Storage.Messages.(storage.ContextMessageStorage); ok {
 		messages, err = contextual.GetAllMessagesContext(ctx, *filters, sort, pagination, merge)
 	} else {
 		messages, err = cli.Storage.Messages.GetAllMessages(*filters, sort, pagination, merge)
@@ -57,15 +65,9 @@ func (s *Server) GetMessages(ctx context.Context, req *__.GetMessagesRequest) (*
 	if err != nil {
 		return nil, err
 	}
-	if req.GetMinReactions() {
-		if reader, ok := cli.Storage.Messages.(storage.ReactionReader); ok {
-			if err := reader.AddReactionSummaries(ctx, reactionSession(cli), messages); err != nil {
-				return nil, err
-			}
-		} else {
-			for _, m := range messages {
-				m.MinReactions = storage.UnavailableReactions()
-			}
+	if req.GetMinReactions() && !hasReader {
+		for _, m := range messages {
+			m.MinReactions = storage.UnavailableReactions()
 		}
 	}
 	response, err := toJsonList(messages)

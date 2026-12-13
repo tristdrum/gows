@@ -6,6 +6,8 @@ import (
 	"go.mau.fi/whatsmeow/types"
 )
 
+const MaxReactionPage = 100
+
 // ReactionSession comes from the linked device, never from a request.
 type ReactionSession struct {
 	Owner, LID       types.JID
@@ -14,7 +16,7 @@ type ReactionSession struct {
 }
 
 type ReactionReader interface {
-	AddReactionSummaries(context.Context, ReactionSession, []*StoredMessage) error
+	GetMessagesWithReactions(context.Context, ReactionSession, MessageFilter, Sort, Pagination, bool) ([]*StoredMessage, error)
 	GetMessageReactions(context.Context, ReactionSession, types.JID, string, int, int) (*StoredMessage, error)
 }
 

@@ -7,14 +7,13 @@ import (
 	"errors"
 	"fmt"
 
+	sq "github.com/Masterminds/squirrel"
 	"github.com/devlikeapro/gows/storage"
 	"github.com/jmoiron/sqlx"
 	"go.mau.fi/whatsmeow/types"
 )
 
 var _ storage.ReactionReader = (*SqlMessageStore)(nil)
-
-const reactionBatchSize = 100
 
 // Only the unwrapped event Message is authoritative. RawMessage and the
 // source web payload can duplicate it or contain unrelated quoted messages.
@@ -60,43 +59,39 @@ type reactionTarget struct {
 	overflow bool
 }
 
-func (s SqlMessageStore) AddReactionSummaries(ctx context.Context, session storage.ReactionSession, messages []*storage.StoredMessage) error {
-	for len(messages) > 0 {
-		batch := messages[:min(len(messages), reactionBatchSize)]
-		ids := make([]string, 0, len(batch))
-		for _, m := range batch {
-			ids = append(ids, m.Info.ID)
-		}
-		result, err := s.projectReactions(ctx, session, ids, types.EmptyJID, 0, 0)
-		if err != nil {
-			return err
-		}
-		for _, m := range batch {
-			m.MinReactions = storage.UnavailableReactions()
-			if r := result[m.Info.ID]; r != nil && r.Info.Chat == m.Info.Chat && r.Info.IsFromMe == m.Info.IsFromMe && r.Info.Sender == m.Info.Sender {
-				m.MinReactions = r.MinReactions
-			}
-		}
-		messages = messages[len(batch):]
+type reactionRead struct {
+	filters storage.MessageFilter
+	sorts   []storage.Sort
+	page    storage.Pagination
+	merge   bool
+	// Detail reads select one exact original and paginate only the actors.
+	id            string
+	chat          types.JID
+	offset, limit int
+}
+
+func (s SqlMessageStore) GetMessagesWithReactions(ctx context.Context, session storage.ReactionSession, filters storage.MessageFilter, order storage.Sort, page storage.Pagination, merge bool) ([]*storage.StoredMessage, error) {
+	if page.Limit < 1 || page.Limit > storage.MaxReactionPage {
+		return nil, errors.New("reaction history requires a limit of 1 to 100")
 	}
-	return nil
+	return s.projectReactions(ctx, session, reactionRead{filters: filters, sorts: []storage.Sort{order}, page: page, merge: merge})
 }
 
 func (s SqlMessageStore) GetMessageReactions(ctx context.Context, session storage.ReactionSession, jid types.JID, id string, offset, limit int) (*storage.StoredMessage, error) {
-	if id == "" || jid.IsEmpty() || offset < 0 || limit < 1 || limit > 100 {
+	if id == "" || jid.IsEmpty() || offset < 0 || limit < 1 || limit > storage.MaxReactionPage {
 		return nil, storage.ErrNotFound
 	}
-	result, err := s.projectReactions(ctx, session, []string{id}, jid, offset, limit)
+	result, err := s.projectReactions(ctx, session, reactionRead{id: id, chat: jid, offset: offset, limit: limit})
 	if err != nil {
 		return nil, err
 	}
-	if result[id] == nil {
+	if len(result) != 1 || result[0].MinReactions.ReactionDetails == nil {
 		return nil, storage.ErrNotFound
 	}
-	return result[id], nil
+	return result[0], nil
 }
 
-func (s SqlMessageStore) projectReactions(ctx context.Context, session storage.ReactionSession, ids []string, chat types.JID, offset, limit int) (map[string]*storage.StoredMessage, error) {
+func (s SqlMessageStore) projectReactions(ctx context.Context, session storage.ReactionSession, req reactionRead) ([]*storage.StoredMessage, error) {
 	opts := &sql.TxOptions{ReadOnly: true}
 	if s.db.DriverName() == "postgres" {
 		opts.Isolation = sql.LevelRepeatableRead
@@ -121,27 +116,28 @@ func (s SqlMessageStore) projectReactions(ctx context.Context, session storage.R
 		// Registration precedes async writes, including linked-device history.
 		session.Unsettled = session.Unsettled || !state.Connected || !state.Offline || state.Pending > 0 || pendingHistory
 	}
-	targets, err := readReactionTargets(ctx, tx, ids)
+	remaining := maxReactionEvidence
+	result, targets, err := s.readReactionTargets(ctx, tx, req, &remaining)
 	if err != nil {
 		return nil, err
 	}
 	if err = requireOrdinaryReactionGroups(ctx, tx, targets); err != nil {
 		return nil, err
 	}
-	if err = readReactionEvents(ctx, tx, targets); err != nil {
+	if err = readReactionEvents(ctx, tx, targets, remaining); err != nil {
 		return nil, err
 	}
-	aliases, err := reactionAliases(ctx, tx, session, chat, targets)
+	aliases, err := reactionAliases(ctx, tx, session, req.chat, targets)
 	if err != nil {
 		return nil, err
 	}
-	result := make(map[string]*storage.StoredMessage, len(targets))
-	for id, t := range targets {
+	for _, t := range targets {
 		if err = ctx.Err(); err != nil {
 			return nil, err
 		}
 		source := aliases.withSourceAliases(t.original, nil)
-		if !source.eligible(session, t.original, chat) {
+		if !source.eligible(session, t.original, req.chat) {
+			t.original.MinReactions = storage.UnavailableReactions()
 			continue
 		}
 		actors := source.withSourceAliases(nil, t.evidence)
@@ -152,88 +148,126 @@ func (s SqlMessageStore) projectReactions(ctx context.Context, session storage.R
 		if state.StorageGapBefore > 0 && t.original.Info.Timestamp.Unix() < state.StorageGapBefore {
 			current.Unsettled = true
 		}
-		t.original.MinReactions = actors.summary(current, t, offset, limit)
-		if limit > 0 {
+		t.original.MinReactions = actors.summary(current, t, req.offset, req.limit)
+		if req.limit > 0 {
 			if err := readReactionNames(ctx, tx, session.Owner, t.original.MinReactions.Actors); err != nil {
 				return nil, err
 			}
 		}
-		result[id] = t.original
 	}
 	return result, tx.Commit()
 }
 
-func readReactionTargets(ctx context.Context, tx *sqlx.Tx, ids []string) (map[string]*reactionTarget, error) {
-	expr, args := buildInExpression("id", ids)
-	rows, err := tx.QueryContext(ctx, tx.Rebind(`SELECT id,jid,from_me,data FROM gows_messages WHERE is_real=true AND jid<>'status@broadcast' AND `+expr), args...)
+// Read originals, their indexed identity and private reaction evidence once.
+// Keep page order separately from the verified targets eligible for projection.
+func (s SqlMessageStore) readReactionTargets(ctx context.Context, tx *sqlx.Tx, req reactionRead, remaining *int) ([]*storage.StoredMessage, map[string]*reactionTarget, error) {
+	conditions, err := s.messageConditions(ctx, tx, req.filters, req.merge)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if req.id != "" {
+		conditions = append(conditions, sq.Eq{"id": req.id})
+	}
+	query, args, err := pageQuery(sq.Select("id", "jid", "from_me", "data").From(s.table.Name).Where(sq.And(conditions)), req.page, req.sorts)
+	if err != nil {
+		return nil, nil, err
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, nil, err
 	}
 	defer rows.Close()
-	targets := make(map[string]*reactionTarget, len(ids))
+	var result []*storage.StoredMessage
+	targets := make(map[string]*reactionTarget)
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		var id, jid string
 		var mine bool
-		var data []byte
+		var data sql.RawBytes
 		if err := rows.Scan(&id, &jid, &mine, &data); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		m := new(storage.StoredMessage)
-		if err := messageMapper.Unmarshal(data, m); err != nil {
-			return nil, errors.New("invalid original reaction source")
+		target := &reactionTarget{original: m}
+		var history *reactionHistory
+		if *remaining >= 0 {
+			history = &reactionHistory{limit: *remaining}
 		}
+		if err := messageMapper.unmarshal(data, m, history); err != nil {
+			return nil, nil, errors.New("invalid original reaction source")
+		}
+		result = append(result, m)
 		if m.Info.ID != id || m.Info.Chat.String() != jid || m.Info.IsFromMe != mine {
+			m.MinReactions = storage.UnavailableReactions()
 			continue
 		}
-		records, err := retainedReactions(data)
-		if err != nil {
-			return nil, err
+		if history != nil && history.overflow {
+			*remaining = -1
+		} else if history != nil {
+			synced, overflow := limitedSyncedEvidence(m, *remaining-len(history.records))
+			if overflow {
+				*remaining = -1
+			} else {
+				target.evidence = append(history.records, synced...)
+				*remaining -= len(target.evidence)
+			}
 		}
-		records = append(records, syncedEvidence(m)...)
-		targets[id] = &reactionTarget{original: m, evidence: records, overflow: len(records) > maxReactionEvidence}
+		targets[id] = target
 	}
-	return targets, rows.Err()
+	return result, targets, rows.Err()
 }
 
-func reactionEventsQuery(dialect string, ids []string) (string, []any) {
+func reactionEventsQuery(dialect string, ids []string, remaining int) (string, []any) {
 	target := reactionTargetExpr(dialect)
 	expr, args := buildInExpression(target, ids)
-	return fmt.Sprintf("SELECT %s,id,jid,from_me,data FROM gows_messages WHERE (%s) IS NOT NULL AND %s LIMIT %d", target, target, expr, maxReactionEvidence+1), args
+	return fmt.Sprintf("SELECT %s,id,jid,from_me,data FROM gows_messages WHERE (%s) IS NOT NULL AND %s LIMIT %d", target, target, expr, remaining+1), args
 }
 
-func readReactionEvents(ctx context.Context, tx *sqlx.Tx, targets map[string]*reactionTarget) error {
+// The budget applies to the whole page, including embedded evidence. Never
+// publish a positive count from a truncated batch: a missing action may remove it.
+func readReactionEvents(ctx context.Context, tx *sqlx.Tx, targets map[string]*reactionTarget, remaining int) error {
 	if len(targets) == 0 {
+		return nil
+	}
+	saturate := func() {
+		for _, t := range targets {
+			t.overflow = true
+			t.evidence = nil
+		}
+	}
+	if remaining < 0 {
+		saturate()
 		return nil
 	}
 	ids := make([]string, 0, len(targets))
 	for id := range targets {
 		ids = append(ids, id)
 	}
-	query, args := reactionEventsQuery(tx.DriverName(), ids)
+	query, args := reactionEventsQuery(tx.DriverName(), ids, remaining)
 	rows, err := tx.QueryContext(ctx, tx.Rebind(query), args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	count := 0
 	for rows.Next() {
-		count++
-		if count > maxReactionEvidence {
-			// No ordering assumptions about an incomplete scan. A discarded
-			// record could be the newest removal for any actor in the batch.
-			for _, t := range targets {
-				t.overflow = true
-			}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if remaining == 0 {
+			saturate()
 			return nil
 		}
+		remaining--
 		var target, id, jid string
 		var mine bool
-		var data []byte
+		var data sql.RawBytes
 		if err := rows.Scan(&target, &id, &jid, &mine, &data); err != nil {
 			return err
 		}
 		t := targets[target]
-		if t == nil || t.overflow {
+		if t == nil {
 			continue
 		}
 		var m storage.StoredMessage
@@ -328,6 +362,7 @@ func requireOrdinaryReactionGroups(ctx context.Context, tx *sqlx.Tx, targets map
 	}
 	for _, unverified := range groups {
 		for _, id := range unverified {
+			targets[id].original.MinReactions = storage.UnavailableReactions()
 			delete(targets, id)
 		}
 	}

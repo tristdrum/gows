@@ -10,6 +10,7 @@ import (
 	sq "github.com/Masterminds/squirrel"
 	"github.com/avast/retry-go"
 	"github.com/devlikeapro/gows/storage"
+	"github.com/jmoiron/sqlx"
 	"go.mau.fi/whatsmeow/types"
 )
 
@@ -35,19 +36,28 @@ func (s SqlMessageStore) GetAllMessages(filters storage.MessageFilter, sort stor
 }
 
 func (s SqlMessageStore) GetAllMessagesContext(ctx context.Context, filters storage.MessageFilter, sort storage.Sort, pagination storage.Pagination, merge bool) ([]*storage.StoredMessage, error) {
+	conditions, err := s.messageConditions(ctx, s.db, filters, merge)
+	if err != nil {
+		return nil, err
+	}
+	return s.FilterByContext(ctx, conditions, []storage.Sort{sort}, pagination)
+}
+
+// History reads with reactions resolve the same filters on their own snapshot.
+func (s SqlMessageStore) messageConditions(ctx context.Context, db sqlx.QueryerContext, filters storage.MessageFilter, merge bool) ([]sq.Sqlizer, error) {
 	conditions := []sq.Sqlizer{sq.NotEq{"jid": "status@broadcast"}}
 	if filters.Jid != nil {
 		target := *filters.Jid
 		jidColumn := fmt.Sprintf("%s.jid", s.table.Name)
 		if merge {
 			var err error
-			target, err = canonicalizeJIDContext(ctx, s.db, *filters.Jid)
+			target, err = canonicalizeJIDContext(ctx, db, *filters.Jid)
 			if err != nil {
 				return nil, err
 			}
 			// Resolve all LID JIDs that map to this phone number in one pre-lookup,
 			// so the WHERE clause uses exact equality and the (jid, timestamp) index.
-			lids, err := reverseLookupLIDsContext(ctx, s.db, target.User)
+			lids, err := reverseLookupLIDsContext(ctx, db, target.User)
 			if err != nil {
 				return nil, err
 			}
@@ -79,8 +89,7 @@ func (s SqlMessageStore) GetAllMessagesContext(ctx context.Context, filters stor
 	}
 
 	conditions = append(conditions, sq.Eq{"is_real": true})
-	sorts := []storage.Sort{sort}
-	return s.FilterByContext(ctx, conditions, sorts, pagination)
+	return conditions, nil
 }
 
 func (s SqlMessageStore) GetChatMessages(jid types.JID, filters storage.MessageFilter, pagination storage.Pagination, merge bool) ([]*storage.StoredMessage, error) {

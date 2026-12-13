@@ -3,6 +3,7 @@ package sqlstorage
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/devlikeapro/gows/storage"
 	"github.com/stretchr/testify/require"
@@ -59,8 +60,9 @@ func TestReactionsExcludeKnownCommunityAnnouncements(t *testing.T) {
 		require.NoError(t, c.NewGroupStorage().UpsertOneGroup(g))
 		_, err := s.GetMessageReactions(context.Background(), reactionSession, orig.Info.Chat, orig.Info.ID, 0, 1)
 		require.ErrorIs(t, err, storage.ErrNotFound)
-		require.NoError(t, s.AddReactionSummaries(context.Background(), reactionSession, []*storage.StoredMessage{orig}))
-		require.Equal(t, "unavailable", orig.MinReactions.Coverage)
+		page := reactionPageForChat(t, s, orig.Info.Chat)
+		require.Len(t, page, 1)
+		require.Equal(t, "unavailable", page[0].MinReactions.Coverage)
 	})
 }
 
@@ -107,9 +109,11 @@ func TestReactionsLinkedDeviceAndDirectAliasPerspectives(t *testing.T) {
 func TestReactionsRequirePositiveGroupMetadata(t *testing.T) {
 	forMessageDatabases(t, func(t *testing.T, s *SqlMessageStore) {
 		m := editOriginal(&waE2E.Message{Conversation: proto.String("private group")})
+		m.Info.Timestamp = time.Now().UTC().Truncate(time.Second).Add(24 * time.Hour)
 		require.NoError(t, s.UpsertOneMessage(m))
 		require.NoError(t, s.UpsertOneMessage(standalone(m, peer, "🙌", m.Info.Timestamp.UnixMilli()+1)))
 		ordinary := groupReactionOriginal(t, s, &waE2E.Message{Conversation: proto.String("verified")})
+		ordinary.Info.Timestamp = m.Info.Timestamp
 		require.NoError(t, s.UpsertOneMessage(ordinary))
 		jid := m.Info.Chat.String()
 		for name, raw := range map[string]string{
@@ -130,9 +134,14 @@ func TestReactionsRequirePositiveGroupMetadata(t *testing.T) {
 				}
 				_, err = s.GetMessageReactions(context.Background(), reactionSession, m.Info.Chat, m.Info.ID, 0, 10)
 				require.ErrorIs(t, err, storage.ErrNotFound)
-				require.NoError(t, s.AddReactionSummaries(context.Background(), reactionSession, []*storage.StoredMessage{m, ordinary}))
-				require.Equal(t, storage.UnavailableReactions(), m.MinReactions)
-				require.True(t, ordinary.MinReactions.OwnKnown)
+				page, err := s.GetMessagesWithReactions(context.Background(), reactionSession, storage.MessageFilter{TimestampGte: &m.Info.Timestamp}, reactionPageOrder, storage.Pagination{Limit: 100}, false)
+				require.NoError(t, err)
+				results := map[string]*storage.ReactionSummary{}
+				for _, item := range page {
+					results[item.Info.ID] = item.MinReactions
+				}
+				require.Equal(t, storage.UnavailableReactions(), results[m.Info.ID])
+				require.True(t, results[ordinary.Info.ID].OwnKnown)
 			})
 		}
 	})
