@@ -23,9 +23,10 @@ const (
 // StoredMessage contains a message and some additional data.
 type StoredMessage struct {
 	*events.Message
-	IsReal  bool
-	Status  *Status
-	MinEdit *MessageEditMetadata `json:"MinEdit,omitempty"`
+	IsReal       bool
+	Status       *Status
+	MinEdit      *MessageEditMetadata `json:"MinEdit,omitempty"`
+	MinReactions *ReactionSummary     `json:"MinReactions,omitempty"` // read projection only, excluded by MessageMapper
 }
 
 // MessageEditMetadata records edit ordering separately from the original send

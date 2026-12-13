@@ -167,7 +167,7 @@ func (g *GoWS) handleMaintenanceEvent(event any) bool {
 			return false
 		}
 		w.wg.Add(1)
-		go func() {
+		persist := func() {
 			defer w.wg.Done()
 			defer func() { <-w.slots }()
 			var result error
@@ -192,7 +192,14 @@ func (g *GoWS) handleMaintenanceEvent(event any) bool {
 			if result == nil {
 				result = g.storageEventHandler.handleMessageEvent(e)
 			}
-		}()
+		}
+		// A successful send can be followed immediately by another action.
+		// Persist reactions before returning so the next read sees the result.
+		if e.Message.GetReactionMessage() != nil || e.Message.GetEncReactionMessage() != nil {
+			persist()
+		} else {
+			go persist()
+		}
 		return true
 	case *events.HistorySync:
 		// Manual mode is the only production source; directly injected/synthetic

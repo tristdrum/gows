@@ -57,6 +57,17 @@ func (s *Server) GetMessages(ctx context.Context, req *__.GetMessagesRequest) (*
 	if err != nil {
 		return nil, err
 	}
+	if req.GetMinReactions() {
+		if reader, ok := cli.Storage.Messages.(storage.ReactionReader); ok {
+			if err := reader.AddReactionSummaries(ctx, reactionSession(cli), messages); err != nil {
+				return nil, err
+			}
+		} else {
+			for _, m := range messages {
+				m.MinReactions = storage.UnavailableReactions()
+			}
+		}
+	}
 	response, err := toJsonList(messages)
 	if err != nil {
 		return nil, fmt.Errorf("error marshaling messages: %w", err)

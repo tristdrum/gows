@@ -46,11 +46,49 @@ The separate [current Status buffer](STATUS_HISTORY.md) adds bounded revoke
 tombstones only for explicitly authorized Status capture. Generic message
 storage continues to exclude Status; ordinary chat semantics above are unchanged.
 
+## Synced reactions
+
+`GetMessages.min_reactions` opts into per-original `MinReactions` summaries.
+`GetMessageReactions` accepts the requested chat JID, original message ID,
+offset and limit (default 50, maximum 100). It checks the linked device,
+ordinary chat, sender, direction and supported original content, then returns
+the original plus one actor page and a revision over the full projected set.
+Callers must bind continuation to the same session, chat, original and revision.
+Device-scoped contact names are resolved for the selected page. No request
+downloads history, emits receipts or alters unread counts.
+
+GOWS indexes standalone reaction target IDs on non-real rows. The expression
+index is additive and leaves `gows_migrations` unchanged for rollback. The
+first startup builds it over retained history. The old image can keep writing
+rows, but lacks the new duplicate protection. Roll back consumers with GOWS.
+Ordinary bodies are never rewritten to apply a standalone reaction. During
+an existing duplicate or edit CAS, private `MinReactionHistory` retains synced
+reaction and add-on evidence that would otherwise be discarded. It follows
+the original's deletion and stays out of RPC JSON.
+
+Read the nested target key from the actor's perspective. Only provider LID
+mappings, linked-device identities and explicit source alternates establish
+aliases. Per actor the latest sender timestamp wins, including blank removals.
+At an equal timestamp removal wins and conflicting non-empty values remain
+unknown. Reaction event persistence completes before the send returns.
+Reads check the session's storage and sync ledger in the same SQL snapshot.
+
+`available_synced_history` covers only retained evidence. Unsupported sources
+have `unavailable` coverage in batches and no detail result. Encrypted,
+ambiguous, unsettled or excessive evidence yields `partial` coverage.
+Batch queries select at most 100 originals and 8,192 standalone actions plus
+one overflow sentinel. An overflow withholds counts for the entire batch.
+Incomplete totals count verified observations only. A zero with incomplete
+coverage cannot prove an empty set. Never infer a no-op when `own_known` is
+false. Only explicit actor pages expose projected actor records. Consumers
+must strip raw `SourceWebMsg.reactions` and `messageAddOns` before exposing
+normalised data.
+
 Run focused regressions from `src/`:
 
 ```sh
 go test ./storage/... ./gows ./server
-go test -race ./storage/sqlstorage -run 'TestMessageIntegrity(CAS|Concurrent|Receipts)'
+go test -race ./storage/sqlstorage ./gows ./server -run 'TestMessageIntegrity(CAS|Concurrent|Receipts)|TestReaction'
 ```
 
 The integrity tests always use temporary SQLite databases. To also run against

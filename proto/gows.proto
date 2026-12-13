@@ -182,6 +182,7 @@ service MessageService {
   //
   rpc GetMessageById(EntityByIdRequest) returns (Json);
   rpc GetMessages(GetMessagesRequest) returns (JsonList);
+  rpc GetMessageReactions(GetMessageReactionsRequest) returns (Json);
 
 
   rpc GetChats(GetChatsRequest) returns (JsonList);
@@ -768,6 +769,15 @@ message GetMessagesRequest {
   Pagination pagination = 3;
   SortBy sortBy = 4;
   OptionalBool merge = 5;
+  bool min_reactions = 6;
+}
+
+message GetMessageReactionsRequest {
+  Session session = 1;
+  string jid = 2;
+  string id = 3;
+  uint32 offset = 4;
+  uint32 limit = 5;
 }
 
 //

@@ -64,11 +64,15 @@ func (s SqlMessageStore) upsertMessage(msg *storage.StoredMessage) error {
 		return err
 	}
 	return s.updateStoredMessage(incoming.Info.ID, func(current *storage.StoredMessage, raw []byte) (*storage.StoredMessage, []byte, error) {
-		accepted, acceptedData := &incoming, data
+		accepted, other, acceptedData := &incoming, current, data
 		// An incomplete duplicate cannot replace real content. Likewise replaying
 		// an original message must not undo an authoritative normalized edit.
-		if current.IsReal && (!incoming.IsReal || messageWasEdited(current) && !messageWasEdited(&incoming)) {
-			accepted, acceptedData = current, raw
+		if current.IsReal && (!incoming.IsReal || messageWasEdited(current) && !messageWasEdited(&incoming)) || keepReactionAction(current, &incoming) {
+			accepted, other, acceptedData = current, &incoming, raw
+		}
+		acceptedData, mergeErr := keepSyncedReactions(acceptedData, raw, accepted, other)
+		if mergeErr != nil {
+			return nil, nil, mergeErr
 		}
 		status := maximumMessageStatus(current.Status, incoming.Status)
 		updated, err := patchMessageState(acceptedData, status, accepted.IsReal)

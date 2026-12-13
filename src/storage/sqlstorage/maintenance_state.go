@@ -21,6 +21,18 @@ type SQLMaintenanceHistoryStore struct {
 	// database. Keep a process-local failure fence as well; restart changes epoch.
 	fault bool
 }
+
+// PersistenceUncertain covers failed ledger writes which the database itself
+// may be unable to record. A process-local failure outlives the failed event.
+func (h *SQLMaintenanceHistoryStore) PersistenceUncertain() bool {
+	if h == nil {
+		return true
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.fault
+}
+
 type maintenanceState struct {
 	Epoch     string `json:"epoch"`
 	Since     int64  `json:"since"`

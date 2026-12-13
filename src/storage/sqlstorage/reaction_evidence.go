@@ -1,0 +1,177 @@
+package sqlstorage
+
+import (
+	"bytes"
+	"encoding/json"
+
+	"github.com/devlikeapro/gows/storage"
+	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waWeb"
+	"go.mau.fi/whatsmeow/types"
+)
+
+// A synced reaction's key describes its actor. A standalone or add-on
+// ReactionMessage.key describes its target from that actor's perspective.
+type reactionEvidence struct {
+	Chat, Sender, Alt, Name string
+	Mine, Unknown           bool
+	Text                    string
+	At                      int64
+	HasTarget, TargetMine   bool
+	TargetChat, Participant string
+}
+
+func (e *reactionEvidence) target(key *waCommon.MessageKey, id string) {
+	e.HasTarget, e.TargetMine = true, key.GetFromMe()
+	e.TargetChat, e.Participant = key.GetRemoteJID(), key.GetParticipant()
+	if key == nil || key.GetID() != id || key.FromMe == nil {
+		e.Unknown = true
+	}
+}
+
+func (e *reactionEvidence) content(msg *waE2E.Message, id string) {
+	r := msg.GetReactionMessage()
+	if r == nil || msg.GetEncReactionMessage() != nil {
+		e.Unknown = true
+		return
+	}
+	e.target(r.GetKey(), id)
+	e.Text, e.At = r.GetText(), r.GetSenderTimestampMS()
+	if r.Text == nil {
+		e.Unknown = true
+	}
+}
+
+func reactionTargetID(m *storage.StoredMessage) string {
+	if id := m.Message.Message.GetReactionMessage().GetKey().GetID(); id != "" {
+		return id
+	}
+	return m.Message.Message.GetEncReactionMessage().GetTargetMessageKey().GetID()
+}
+
+func standaloneEvidence(m *storage.StoredMessage, target string) reactionEvidence {
+	e := reactionEvidence{Chat: m.Info.Chat.String(), Sender: m.Info.Sender.String(), Alt: m.Info.SenderAlt.String(),
+		Name: m.Info.PushName, Mine: m.Info.IsFromMe, Unknown: !reactionUser(m.Info.Sender) || m.Info.IsGroup != (m.Info.Chat.Server == types.GroupServer)}
+	e.content(m.Message.Message, target)
+	return e
+}
+
+func syncedActor(key *waCommon.MessageKey, m *storage.StoredMessage) reactionEvidence {
+	e := reactionEvidence{Chat: key.GetRemoteJID(), Sender: key.GetParticipant(), Mine: key.GetFromMe()}
+	if key == nil || key.FromMe == nil || key.GetID() == "" || key.GetID() == m.Info.ID {
+		e.Unknown = true
+	}
+	if e.Sender == "" && !e.Mine && !m.Info.IsGroup {
+		e.Sender = e.Chat
+	}
+	return e
+}
+
+func syncedEvidence(m *storage.StoredMessage) []reactionEvidence {
+	src := m.SourceWebMsg
+	var result []reactionEvidence
+	for _, r := range src.GetReactions() {
+		e := syncedActor(r.GetKey(), m)
+		e.Text, e.At = r.GetText(), r.GetSenderTimestampMS()
+		if r.Text == nil {
+			e.Unknown = true
+		}
+		result = append(result, e)
+	}
+	for _, a := range src.GetMessageAddOns() {
+		msg := a.GetMessageAddOn()
+		if a.GetMessageAddOnType() != waWeb.MessageAddOn_REACTION && msg.GetReactionMessage() == nil && msg.GetEncReactionMessage() == nil {
+			continue
+		}
+		e := syncedActor(a.GetMessageAddOnKey(), m)
+		e.content(msg, m.Info.ID)
+		if e.At == 0 {
+			e.At = a.GetSenderTimestampMS()
+		}
+		if a.GetMessageAddOnType() != waWeb.MessageAddOn_REACTION && a.GetMessageAddOnType() != waWeb.MessageAddOn_UNDEFINED {
+			e.Unknown = true
+		}
+		result = append(result, e)
+	}
+	if len(result) > 0 {
+		// ParseWebMessage assigns the conversation's chat to Info. A nested
+		// source key must still belong to the same original.
+		if k := src.GetKey(); k == nil || k.GetID() != m.Info.ID || k.FromMe == nil || k.GetFromMe() != m.Info.IsFromMe || k.GetRemoteJID() != m.Info.Chat.String() {
+			return []reactionEvidence{{Unknown: true}}
+		}
+	}
+	return result
+}
+
+// Keep lost synced evidence inside the original row's existing CAS. The
+// private field travels with that row on delete and is never part of RPC JSON.
+const maxReactionEvidence = 8192
+
+func retainedReactions(data []byte) ([]reactionEvidence, error) {
+	if !bytes.Contains(data, []byte(`"MinReactionHistory"`)) {
+		return nil, nil
+	}
+	var row struct{ MinReactionHistory []reactionEvidence }
+	err := json.Unmarshal(data, &row)
+	return row.MinReactionHistory, err
+}
+
+func keepSyncedReactions(data, prior []byte, accepted, other *storage.StoredMessage) ([]byte, error) {
+	if !accepted.IsReal {
+		return data, nil
+	}
+	records, err := retainedReactions(prior)
+	if err != nil {
+		return nil, err
+	}
+	more := syncedEvidence(other)
+	if len(records)+len(more) == 0 {
+		return data, nil
+	}
+	if len(more) > 0 && (accepted.Info.Chat.ToNonAD() != other.Info.Chat.ToNonAD() || accepted.Info.IsFromMe != other.Info.IsFromMe ||
+		accepted.Info.IsGroup != other.Info.IsGroup || !sameSender(accepted.Info.Sender, other.Info.Sender, other.Info.SenderAlt) && !sameSender(accepted.Info.SenderAlt, other.Info.Sender, other.Info.SenderAlt)) {
+		// Never attribute another original's snapshot to this message.
+		more = []reactionEvidence{{Unknown: true}}
+	}
+	seen := make(map[reactionEvidence]bool)
+	for _, e := range syncedEvidence(accepted) {
+		seen[e] = true
+	}
+	var history []reactionEvidence
+	for _, e := range append(records, more...) {
+		if seen[e] {
+			continue
+		}
+		seen[e] = true
+		history = append(history, e)
+		if len(history) > maxReactionEvidence {
+			history = []reactionEvidence{{Unknown: true}}
+			break
+		}
+	}
+	obj, err := jsonObject(data)
+	if err != nil {
+		return nil, err
+	}
+	delete(obj, "MinReactionHistory")
+	if len(history) > 0 {
+		obj["MinReactionHistory"], err = json.Marshal(history)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return json.Marshal(obj)
+}
+
+// An event ID denotes one immutable action. A key-only duplicate, a stale
+// version or a conflicting sender must not erase a known removal.
+func keepReactionAction(current, incoming *storage.StoredMessage) bool {
+	id := reactionTargetID(current)
+	if id == "" {
+		return false
+	}
+	before, after := standaloneEvidence(current, id), standaloneEvidence(incoming, id)
+	return after.Unknown || after.At <= 0 || before.Chat != after.Chat || before.Sender != after.Sender ||
+		before.Mine != after.Mine || !before.Unknown && after.At <= before.At
+}
