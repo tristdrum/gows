@@ -70,7 +70,8 @@ func (s SqlMessageStore) upsertMessage(msg *storage.StoredMessage) error {
 		if current.IsReal && (!incoming.IsReal || messageWasEdited(current) && !messageWasEdited(&incoming)) || keepReactionAction(current, &incoming) {
 			accepted, acceptedData = current, raw
 		}
-		acceptedData, mergeErr := keepSyncedReactions(acceptedData, raw, accepted, current, &incoming)
+		timeConflict := conflictingReactionTimes(current, &incoming)
+		acceptedData, mergeErr := keepSyncedReactions(acceptedData, raw, accepted, current, &incoming, timeConflict)
 		if mergeErr != nil {
 			return nil, nil, mergeErr
 		}

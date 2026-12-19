@@ -34,13 +34,14 @@ func (h *SQLMaintenanceHistoryStore) PersistenceUncertain() bool {
 }
 
 type maintenanceState struct {
-	Epoch            string `json:"epoch"`
-	Since            int64  `json:"since"`
-	Connected        bool   `json:"connected"`
-	Offline          bool   `json:"offline"`
-	Pending          int    `json:"pending"`
-	Fault            string `json:"fault,omitempty"`
-	StorageGapBefore int64  `json:"storage_gap_before,omitempty"`
+	Epoch            string       `json:"epoch"`
+	Since            int64        `json:"since"`
+	Connected        bool         `json:"connected"`
+	Offline          bool         `json:"offline"`
+	Pending          int          `json:"pending"`
+	Fault            string       `json:"fault,omitempty"`
+	StorageGapBefore int64        `json:"storage_gap_before,omitempty"`
+	ReactionGap      *reactionGap `json:"reaction_gap,omitempty"`
 }
 
 // Additive side tables deliberately leave gows_migrations at its existing
@@ -52,6 +53,8 @@ func (c *GContainer) NewMaintenanceHistoryStorage(ctx context.Context) (*SQLMain
 		`CREATE TABLE IF NOT EXISTS gows_maintenance_activity(id TEXT PRIMARY KEY,provider_jid TEXT NOT NULL,jid TEXT NOT NULL,timestamp BIGINT NOT NULL,from_me BOOLEAN NOT NULL,identity_known BOOLEAN NOT NULL,deleted BOOLEAN NOT NULL DEFAULT FALSE,revision BIGINT NOT NULL DEFAULT 0)`,
 		`CREATE INDEX IF NOT EXISTS gows_maintenance_activity_order ON gows_maintenance_activity(timestamp,jid,id)`,
 		`CREATE TABLE IF NOT EXISTS gows_maintenance_writes(id TEXT NOT NULL,jid TEXT NOT NULL,timestamp TIMESTAMP NOT NULL,depth INTEGER NOT NULL,PRIMARY KEY(id,jid,timestamp))`,
+		`CREATE TABLE IF NOT EXISTS gows_reaction_faults(id TEXT PRIMARY KEY)`,
+		`CREATE TABLE IF NOT EXISTS gows_reaction_revoked(id TEXT PRIMARY KEY)`,
 		`CREATE TABLE IF NOT EXISTS gows_maintenance_history_jobs(id TEXT PRIMARY KEY,notification BYTEA NOT NULL,stored BOOLEAN NOT NULL DEFAULT FALSE,acked BOOLEAN NOT NULL DEFAULT FALSE,attempts INTEGER NOT NULL DEFAULT 0,last_error TEXT NOT NULL DEFAULT '',created BIGINT NOT NULL)`,
 	} {
 		if _, err := c.db.ExecContext(ctx, q); err != nil {
@@ -89,6 +92,12 @@ func (c *GContainer) NewMaintenanceHistoryStorage(ctx context.Context) (*SQLMain
 		}
 		// Remove stale metadata accidentally imported by a previous private reader.
 		if _, err := tx.ExecContext(ctx, `DELETE FROM gows_maintenance_activity WHERE NOT `+maintenanceChatSQL("provider_jid")+` OR NOT `+maintenanceChatSQL("jid")); err != nil {
+			return err
+		}
+		// A previous image may have replayed an already deleted message.
+		// Keep the denial after short-lived activity metadata is pruned.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO gows_reaction_revoked(id)
+			SELECT id FROM gows_maintenance_activity WHERE deleted=TRUE ON CONFLICT(id) DO NOTHING`); err != nil {
 			return err
 		}
 		var untracked bool
@@ -162,9 +171,7 @@ func (h *SQLMaintenanceHistoryStore) change(ctx context.Context, fn func(*sqlx.T
 		return err
 	}
 	// Preserve pre-upgrade evidence before another fault can replace it.
-	if s.StorageGapBefore == 0 && (s.Fault == "storage_failed" || s.Fault == "storage_interrupted") {
-		s.StorageGapBefore = s.Since
-	}
+	s.preserveLegacyGap()
 	if err = fn(tx, &s); err != nil {
 		return err
 	}
@@ -206,7 +213,7 @@ func (h *SQLMaintenanceHistoryStore) Finish(ctx context.Context, storeErr error)
 		}
 		s.Pending--
 		if storeErr != nil {
-			s.recordFault("storage_failed")
+			return recordWriteFailure(ctx, tx, s, "", storeErr)
 		}
 		return nil
 	})
@@ -231,7 +238,8 @@ func (h *SQLMaintenanceHistoryStore) Fail(ctx context.Context, reason string) er
 func (s *maintenanceState) recordFault(reason string) {
 	s.Fault = reason
 	s.Since = time.Now().Unix() + 1
-	if reason == "storage_failed" || reason == "storage_interrupted" {
+	if reason == "storage_failed" || reason == "storage_interrupted" || s.unregisteredHistory() {
 		s.StorageGapBefore = max(s.StorageGapBefore, s.Since)
+		s.ReactionGap = nil
 	}
 }

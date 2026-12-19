@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	sq "github.com/Masterminds/squirrel"
 	"github.com/devlikeapro/gows/storage"
@@ -54,9 +55,11 @@ func (c *GContainer) installReactionIndex() error {
 }
 
 type reactionTarget struct {
-	original *storage.StoredMessage
-	evidence []reactionEvidence
-	overflow bool
+	original     *storage.StoredMessage
+	evidence     []reactionEvidence
+	overflow     bool
+	unsettled    bool
+	timeConflict bool
 }
 
 type reactionRead struct {
@@ -101,23 +104,16 @@ func (s SqlMessageStore) projectReactions(ctx context.Context, session storage.R
 		return nil, err
 	}
 	defer tx.Rollback()
-	var state maintenanceState
+	var chronology reactionChronology
 	if session.CheckMaintenance {
-		var raw string
-		var pendingHistory bool
-		if err := tx.QueryRowContext(ctx, `SELECT data, EXISTS(SELECT 1 FROM gows_maintenance_history_jobs WHERE stored=false)
-			FROM gows_maintenance_state WHERE id=1`).Scan(&raw, &pendingHistory); err != nil {
+		chronology, err = s.readReactionChronology(ctx, tx)
+		if err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal([]byte(raw), &state); err != nil {
-			return nil, err
-		}
-		// A read must use the same SQL snapshot as the persistence ledger.
-		// Registration precedes async writes, including linked-device history.
-		session.Unsettled = session.Unsettled || !state.Connected || !state.Offline || state.Pending > 0 || pendingHistory
+		session.Unsettled = session.Unsettled || chronology.unsettled
 	}
 	remaining := maxReactionEvidence
-	result, targets, err := s.readReactionTargets(ctx, tx, req, &remaining)
+	result, targets, err := s.readReactionTargets(ctx, tx, req, &remaining, session.CheckMaintenance)
 	if err != nil {
 		return nil, err
 	}
@@ -126,6 +122,11 @@ func (s SqlMessageStore) projectReactions(ctx context.Context, session storage.R
 	}
 	if err = readReactionEvents(ctx, tx, targets, remaining); err != nil {
 		return nil, err
+	}
+	if session.CheckMaintenance {
+		if err = readReactionFaults(ctx, tx, targets); err != nil {
+			return nil, err
+		}
 	}
 	aliases, err := reactionAliases(ctx, tx, session, req.chat, targets)
 	if err != nil {
@@ -142,12 +143,7 @@ func (s SqlMessageStore) projectReactions(ctx context.Context, session storage.R
 		}
 		actors := source.withSourceAliases(nil, t.evidence)
 		current := session
-		// Ordinary activity tracking (including untracked writes) cannot
-		// establish reaction coverage. Storage faults can outlive reconnect
-		// but cannot have lost actions on originals sent after the gap.
-		if state.StorageGapBefore > 0 && t.original.Info.Timestamp.Unix() < state.StorageGapBefore {
-			current.Unsettled = true
-		}
+		current.Unsettled = current.Unsettled || t.unsettled || !chronology.covers(t, source)
 		t.original.MinReactions = actors.summary(current, t, req.offset, req.limit)
 		if req.limit > 0 {
 			if err := readReactionNames(ctx, tx, session.Owner, t.original.MinReactions.Actors); err != nil {
@@ -158,9 +154,16 @@ func (s SqlMessageStore) projectReactions(ctx context.Context, session storage.R
 	return result, tx.Commit()
 }
 
+// Both the legacy activity tombstone and a durable revoke override a
+// replayed row. Only pass the message-ID column of a package-owned query.
+func reactionRevokedSQL(id string) string {
+	return "EXISTS(SELECT 1 FROM gows_maintenance_activity a WHERE a.id=" + id + " AND a.deleted=TRUE) OR " +
+		"EXISTS(SELECT 1 FROM gows_reaction_revoked r WHERE r.id=" + id + ")"
+}
+
 // Read originals, their indexed identity and private reaction evidence once.
 // Keep page order separately from the verified targets eligible for projection.
-func (s SqlMessageStore) readReactionTargets(ctx context.Context, tx *sqlx.Tx, req reactionRead, remaining *int) ([]*storage.StoredMessage, map[string]*reactionTarget, error) {
+func (s SqlMessageStore) readReactionTargets(ctx context.Context, tx *sqlx.Tx, req reactionRead, remaining *int, checkMaintenance bool) ([]*storage.StoredMessage, map[string]*reactionTarget, error) {
 	conditions, err := s.messageConditions(ctx, tx, req.filters, req.merge)
 	if err != nil {
 		return nil, nil, err
@@ -168,7 +171,16 @@ func (s SqlMessageStore) readReactionTargets(ctx context.Context, tx *sqlx.Tx, r
 	if req.id != "" {
 		conditions = append(conditions, sq.Eq{"id": req.id})
 	}
-	query, args, err := pageQuery(sq.Select("id", "jid", "from_me", "data").From(s.table.Name).Where(sq.And(conditions)), req.page, req.sorts)
+	// An older writer could replace both the indexed and serialized time.
+	// The activity ledger never proves reaction coverage, but a retained
+	// first observation can disprove the time of a replay.
+	firstSeen := "NULL AS first_seen_second"
+	if checkMaintenance {
+		// Exclude revoked bodies before applying page bounds or decoding.
+		conditions = append(conditions, sq.Expr("NOT ("+reactionRevokedSQL("gows_messages.id")+")"))
+		firstSeen = "(SELECT a.timestamp FROM gows_maintenance_activity a WHERE a.id=gows_messages.id) AS first_seen_second"
+	}
+	query, args, err := pageQuery(sq.Select("id", "jid", "from_me", "timestamp", firstSeen, "data").From(s.table.Name).Where(sq.And(conditions)), req.page, req.sorts)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -185,8 +197,10 @@ func (s SqlMessageStore) readReactionTargets(ctx context.Context, tx *sqlx.Tx, r
 		}
 		var id, jid string
 		var mine bool
+		var indexed time.Time
+		var observed sql.NullInt64
 		var data sql.RawBytes
-		if err := rows.Scan(&id, &jid, &mine, &data); err != nil {
+		if err := rows.Scan(&id, &jid, &mine, &indexed, &observed, &data); err != nil {
 			return nil, nil, err
 		}
 		m := new(storage.StoredMessage)
@@ -203,6 +217,16 @@ func (s SqlMessageStore) readReactionTargets(ctx context.Context, tx *sqlx.Tx, r
 			m.MinReactions = storage.UnavailableReactions()
 			continue
 		}
+		second := m.Info.Timestamp.Unix()
+		// PostgreSQL indexes the original wall clock without its offset.
+		// Retain the existing unread projection. Compare the stored local
+		// components and use the provider timestamp for chronology.
+		indexSecond := second
+		if s.db.DriverName() == "postgres" {
+			_, offset := m.Info.Timestamp.Zone()
+			indexSecond += int64(offset)
+		}
+		target.timeConflict = indexed.Unix() != indexSecond || observed.Valid && observed.Int64 != second || history != nil && history.timeConflict
 		if history != nil && history.overflow {
 			*remaining = -1
 		} else if history != nil {

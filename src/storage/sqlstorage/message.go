@@ -15,6 +15,7 @@ import (
 )
 
 type SqlMessageStore struct {
+	clocks *reactionClockCache
 	*EntityRepository[storage.StoredMessage]
 }
 
@@ -27,7 +28,8 @@ func (gc *GContainer) NewMessageStorage() *SqlMessageStore {
 		messageMapper,
 	)
 	return &SqlMessageStore{
-		repo,
+		clocks:           &reactionClockCache{},
+		EntityRepository: repo,
 	}
 }
 

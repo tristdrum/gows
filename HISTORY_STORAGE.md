@@ -159,3 +159,22 @@ account/session/shard/epoch routing plus the active process's database path
 immediately before a production operation. This file-level command cannot
 establish those application routing facts. Run the exact known row first, then
 separately audit any approved bounded remainder.
+
+## Reaction failures and old imports
+
+An eligible original must postdate the most recent relevant unresolved evidence.
+Only validated terminal storage failures after five attempts can use an import
+cutoff. Inline evidence also checks the decoded provider timestamps. Indirect
+non-blocking data uses the immutable registration second with clock allowance.
+Current writes, in-flight downloads, missing evidence, time contradictions and
+other failures stay partial. The aggregate compressed read budget is 8 MiB.
+Only bounded digest and time metadata are cached within the session.
+
+An unrelated metadata failure after successful storage retains the voice warning
+without hiding verified reactions. A failed message, reaction or revoke with an
+exact target affects that target. Failed identity changes and unidentifiable losses
+stay broad. Revoked messages and reaction references remain excluded across
+physical deletion, stale duplicates and short-lived activity pruning. Checks run
+in the same read transaction as the indexed original, embedded actions and alias
+map. See [the maintenance contract](MAINTENANCE_HISTORY.md) for the read-only
+audit of older jobs and rollback behaviour.

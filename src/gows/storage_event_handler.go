@@ -8,6 +8,7 @@ import (
 
 	"github.com/avast/retry-go"
 	"github.com/devlikeapro/gows/storage"
+	"github.com/devlikeapro/gows/storage/sqlstorage"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/types"
@@ -443,8 +444,7 @@ func (st *StorageEventHandler) handleContactLidJidMapping(contact *events.Contac
 		if act.GetLidJID() != "" {
 			lid, err = types.ParseJID(act.GetLidJID())
 			if err != nil {
-				st.log.Errorf("Failed to parse LID JID: %v", err)
-				return err
+				return sqlstorage.ErrMetadataWrite
 			}
 		}
 
@@ -454,8 +454,7 @@ func (st *StorageEventHandler) handleContactLidJidMapping(contact *events.Contac
 		if act.GetPnJID() != "" {
 			jid, err = types.ParseJID(act.GetPnJID())
 			if err != nil {
-				st.log.Errorf("Failed to parse PN JID: %v", err)
-				return err
+				return sqlstorage.ErrMetadataWrite
 			}
 		}
 	}
@@ -464,6 +463,11 @@ func (st *StorageEventHandler) handleContactLidJidMapping(contact *events.Contac
 	if lid == types.EmptyJID || jid == types.EmptyJID {
 		return nil
 	}
+	if lid.Server != types.HiddenUserServer || jid.Server != types.DefaultUserServer || lid.User == "" || jid.User == "" {
+		return sqlstorage.ErrMetadataWrite
+	}
+	// Unlike a malformed contact, an attempted alias reassignment can
+	// leave the previous actor mapping in use if the write fails.
 	err = cli.Store.LIDs.PutLIDMapping(ctx, lid, jid)
 	if err != nil {
 		st.log.Errorf("Failed to update LID mapping (%v => %v): %v", lid, jid, err)

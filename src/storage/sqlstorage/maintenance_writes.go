@@ -18,6 +18,8 @@ type MaintenanceWrite struct {
 	ID        string    `db:"id"`
 	JID       string    `db:"jid"`
 	Timestamp time.Time `db:"timestamp"`
+	// Failure attribution only. Does not grant SQL write authority.
+	faultTarget string
 }
 
 func (h *SQLMaintenanceHistoryStore) BeginMessage(ctx context.Context, msg *events.Message) (writes []MaintenanceWrite, err error) {
@@ -52,6 +54,7 @@ func (h *SQLMaintenanceHistoryStore) BeginMessage(ctx context.Context, msg *even
 				}
 			}
 		}
+		writes[0].faultTarget = reactionFaultTarget(msg, edit)
 		for _, write := range writes {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO gows_maintenance_writes(id,jid,timestamp,depth) VALUES($1,$2,$3,1) ON CONFLICT(id,jid,timestamp) DO UPDATE SET depth=gows_maintenance_writes.depth+1`, write.ID, write.JID, write.Timestamp); err != nil {
 				return err
@@ -94,7 +97,7 @@ func (h *SQLMaintenanceHistoryStore) FinishMessage(ctx context.Context, writes [
 		}
 		s.Pending--
 		if storeErr != nil {
-			s.recordFault("storage_failed")
+			return recordWriteFailure(ctx, tx, s, writes[0].faultTarget, storeErr)
 		}
 		return nil
 	})

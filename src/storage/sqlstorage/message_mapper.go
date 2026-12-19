@@ -56,6 +56,9 @@ type messageTemp struct {
 	Status                storage.Status                `json:"Status"`
 	IsReal                bool                          `json:"IsReal"`
 	MinEdit               *storage.MessageEditMetadata  `json:"MinEdit,omitempty"`
+
+	// Kept private to the reaction projection, never copied onto StoredMessage.
+	MinReactionTimeConflict json.RawMessage `json:"MinReactionTimeConflict,omitempty"`
 }
 
 func (f *MessageMapper) Marshal(msg *storage.StoredMessage) ([]byte, error) {
@@ -125,6 +128,9 @@ func (f *MessageMapper) unmarshal(data []byte, msg *storage.StoredMessage, histo
 		return err
 	}
 
+	if history != nil {
+		history.timeConflict = len(temp.MinReactionTimeConflict) > 0
+	}
 	// Initialize Message only if needed
 	if msg.Message == nil {
 		msg.Message = &events.Message{}

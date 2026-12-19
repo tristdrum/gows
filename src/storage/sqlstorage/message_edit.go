@@ -125,7 +125,7 @@ func (s SqlMessageStore) applyMessageEdit(incoming *storage.StoredMessage, edit 
 			if edit.GetTimestampMS() <= current.MinEdit.EditedAtMS {
 				// Keep the first representation for equal versions. Arrival order
 				// cannot promote an older edit or reinterpret a duplicate.
-				updated, err := keepSyncedReactions(raw, raw, current, current, incoming)
+				updated, err := keepSyncedReactions(raw, raw, current, current, incoming, false)
 				return current, updated, err
 			}
 		}
@@ -135,7 +135,7 @@ func (s SqlMessageStore) applyMessageEdit(incoming *storage.StoredMessage, edit 
 		if err != nil {
 			return nil, nil, fmt.Errorf("cannot merge message edit: %w", err)
 		}
-		updated, err = keepSyncedReactions(updated, raw, current, current, incoming)
+		updated, err = keepSyncedReactions(updated, raw, current, current, incoming, false)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -148,7 +148,7 @@ func originalMessageTime(current *storage.StoredMessage) int64 {
 	if current.MinEdit != nil {
 		return current.MinEdit.OriginalTimestampMS
 	}
-	if current.IsEdit || current.Info.Edit == types.EditAttributeMessageEdit || current.Info.Timestamp.IsZero() {
+	if current.IsEdit || current.Info.Edit == types.EditAttributeMessageEdit || current.Info.Timestamp.IsZero() || hasReactionEditFrame(current) {
 		return 0
 	}
 	return current.Info.Timestamp.UnixMilli()

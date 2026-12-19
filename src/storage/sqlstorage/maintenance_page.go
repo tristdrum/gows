@@ -249,6 +249,20 @@ func (h *SQLMaintenanceHistoryStore) Seed(ctx context.Context) error {
 // Retain no deleted content. An unknown target cannot prove quiet activity.
 func (h *SQLMaintenanceHistoryStore) Revoke(ctx context.Context, id string) error {
 	return h.change(ctx, func(tx *sqlx.Tx, s *maintenanceState) error {
+		// Persist the provider target before physical deletion. A standalone
+		// action or a late original may have no ordinary activity row.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO gows_reaction_revoked(id) VALUES($1) ON CONFLICT(id) DO NOTHING`, id); err != nil {
+			return err
+		}
+		// Deleting a standalone action also removes its link to the original.
+		// Preserve that exact indexed target now so a revoked removal can
+		// never make an older positive look current. No body or actor is kept.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO gows_reaction_faults(id)
+			SELECT target FROM (SELECT `+reactionTargetExpr(tx.DriverName())+` AS target FROM gows_messages WHERE id=$1) AS revoked_action
+			WHERE target<>$1 AND length(target) BETWEEN 1 AND 128 AND trim(target)=target
+			ON CONFLICT(id) DO NOTHING`, id); err != nil {
+			return err
+		}
 		result, err := tx.ExecContext(ctx, `UPDATE gows_maintenance_activity SET deleted=TRUE,revision=(SELECT revision FROM gows_maintenance_state WHERE id=1) WHERE id=$1`, id)
 		if err != nil {
 			return err

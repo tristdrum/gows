@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -14,9 +15,23 @@ import (
 
 func run(args []string) error {
 	if len(args) < 1 {
-		return errors.New("usage: history-classification-repair audit|apply|rollback [flags]")
+		return errors.New("usage: history-classification-repair audit-imports|audit|apply|rollback [flags]")
 	}
 	mode := args[0]
+	if mode == "audit-imports" {
+		if len(args) != 3 || args[1] != "--db" || !filepath.IsAbs(args[2]) {
+			return errors.New("audit-imports requires one absolute --db path")
+		}
+		path, err := filepath.EvalSymlinks(args[2])
+		if err != nil || path != args[2] {
+			return errors.New("unverified database path")
+		}
+		report, err := historyrepair.AuditImports(context.Background(), path)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(report)
+	}
 	flags := flag.NewFlagSet(mode, flag.ContinueOnError)
 	database := flags.String("db", "", "exact existing SQLite database path")
 	manifestPath := flags.String("manifest", "", "private manifest file (created exclusively by audit)")

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/devlikeapro/gows/storage"
 	"go.mau.fi/whatsmeow/proto/waCommon"
@@ -15,6 +16,8 @@ import (
 // A synced reaction's key describes its actor. A standalone or add-on
 // ReactionMessage.key describes its target from that actor's perspective.
 type reactionEvidence struct {
+	// The provider action ID is private and survives duplicate/edit CAS.
+	ActionID                string `json:"ActionID,omitempty"`
 	Chat, Sender, Alt, Name string
 	Mine, Unknown           bool
 	Text                    string
@@ -62,16 +65,22 @@ func reactionTargetID(m *storage.StoredMessage) string {
 }
 
 func standaloneEvidence(m *storage.StoredMessage, target string) reactionEvidence {
-	e := reactionEvidence{Chat: m.Info.Chat.String(), Sender: m.Info.Sender.String(), Alt: m.Info.SenderAlt.String(),
+	e := reactionEvidence{ActionID: m.Info.ID, Chat: m.Info.Chat.String(), Sender: m.Info.Sender.String(), Alt: m.Info.SenderAlt.String(),
 		Name: m.Info.PushName, Mine: m.Info.IsFromMe, Unknown: !reactionUser(m.Info.Sender) || m.Info.IsGroup != (m.Info.Chat.Server == types.GroupServer)}
 	e.content(m.Message.Message, target)
 	return e
 }
 
+func validReactionActionID(id, original string) bool {
+	return id != "" && id != original && len(id) <= 128 && strings.TrimSpace(id) == id && !strings.ContainsRune(id, 0)
+}
+
 func syncedActor(key *waCommon.MessageKey, m *storage.StoredMessage) reactionEvidence {
 	e := reactionEvidence{Chat: key.GetRemoteJID(), Sender: key.GetParticipant(), Mine: key.GetFromMe()}
-	if key == nil || key.FromMe == nil || key.GetID() == "" || key.GetID() == m.Info.ID {
+	if key == nil || key.FromMe == nil || !validReactionActionID(key.GetID(), m.Info.ID) {
 		e.Unknown = true
+	} else {
+		e.ActionID = key.GetID()
 	}
 	if e.Sender == "" && !e.Mine && !m.Info.IsGroup {
 		e.Sender = e.Chat
@@ -140,9 +149,10 @@ const maxReactionEvidence = 8192
 // Decode the private array incrementally. The enclosing JSON is already
 // validated by encoding/json. A sentinel entry ends collection immediately.
 type reactionHistory struct {
-	limit    int
-	records  []reactionEvidence
-	overflow bool
+	timeConflict bool
+	limit        int
+	records      []reactionEvidence
+	overflow     bool
 }
 
 func (h *reactionHistory) UnmarshalJSON(data []byte) error {
@@ -165,22 +175,25 @@ func (h *reactionHistory) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func retainedReactions(data []byte) ([]reactionEvidence, error) {
-	if !bytes.Contains(data, []byte(`"MinReactionHistory"`)) {
-		return nil, nil
+func retainedReactions(data []byte) ([]reactionEvidence, bool, error) {
+	if !bytes.Contains(data, []byte(`"MinReaction`)) {
+		return nil, false, nil
 	}
-	var row struct{ MinReactionHistory reactionHistory }
+	var row struct {
+		MinReactionHistory      reactionHistory
+		MinReactionTimeConflict json.RawMessage
+	}
 	row.MinReactionHistory.limit = maxReactionEvidence
 	if err := json.Unmarshal(data, &row); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if row.MinReactionHistory.overflow {
-		return []reactionEvidence{{Unknown: true}}, nil
+		row.MinReactionHistory.records = []reactionEvidence{{Unknown: true}}
 	}
-	return row.MinReactionHistory.records, nil
+	return row.MinReactionHistory.records, len(row.MinReactionTimeConflict) > 0, nil
 }
 
-func keepSyncedReactions(data, prior []byte, accepted, current, incoming *storage.StoredMessage) ([]byte, error) {
+func keepSyncedReactions(data, prior []byte, accepted, current, incoming *storage.StoredMessage, timeConflict bool) ([]byte, error) {
 	if !accepted.IsReal {
 		return data, nil
 	}
@@ -188,12 +201,12 @@ func keepSyncedReactions(data, prior []byte, accepted, current, incoming *storag
 	if accepted == current {
 		other = incoming
 	}
-	records, err := retainedReactions(prior)
+	records, priorConflict, err := retainedReactions(prior)
 	if err != nil {
 		return nil, err
 	}
 	more := syncedEvidence(other)
-	if len(records)+len(more) == 0 {
+	if !timeConflict && !priorConflict && len(records)+len(more) == 0 {
 		return data, nil
 	}
 	if (len(more) > 0 || accepted != current) && (accepted.Info.Chat.ToNonAD() != other.Info.Chat.ToNonAD() || accepted.Info.IsFromMe != other.Info.IsFromMe ||
@@ -224,6 +237,9 @@ func keepSyncedReactions(data, prior []byte, accepted, current, incoming *storag
 	obj, err := jsonObject(data)
 	if err != nil {
 		return nil, err
+	}
+	if timeConflict || priorConflict {
+		obj["MinReactionTimeConflict"] = json.RawMessage("true")
 	}
 	delete(obj, "MinReactionHistory")
 	if len(history) > 0 {

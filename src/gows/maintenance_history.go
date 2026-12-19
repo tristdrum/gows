@@ -26,7 +26,7 @@ type maintenanceWorker struct {
 	slots       chan struct{}
 	mu          sync.Mutex
 	closing     bool
-	download    func(context.Context, *waE2E.HistorySyncNotification, bool) (*waHistorySync.HistorySync, error)
+	download    func(context.Context, *waE2E.HistorySyncNotification) (*waHistorySync.HistorySync, error)
 	acknowledge func(context.Context, types.MessageID, types.ReceiptType) error
 	persist     func(context.Context, *events.HistorySync) error
 	auxiliary   func(context.Context, *waHistorySync.HistorySync) error
@@ -65,7 +65,7 @@ func (g *GoWS) startMaintenanceHistory(dialect, address string) error {
 	}
 
 	ctx, cancel := context.WithCancel(g.Context)
-	w := &maintenanceWorker{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), slots: make(chan struct{}, 4), download: g.DownloadHistorySync, acknowledge: g.SendProtocolMessageReceipt, persist: g.storageEventHandler.handleHistorySyncContext, auxiliary: g.persistHistoryAuxiliary}
+	w := &maintenanceWorker{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), slots: make(chan struct{}, 4), download: g.downloadHistoryBlob, acknowledge: g.SendProtocolMessageReceipt, persist: g.storageEventHandler.handleHistorySyncContext, auxiliary: g.persistHistoryAuxiliary}
 	w.publish = func(ctx context.Context, event *events.HistorySync) error {
 		select {
 		case g.events <- event:
@@ -162,7 +162,11 @@ func (g *GoWS) handleMaintenanceEvent(event any) bool {
 		}
 		writes, err := h.BeginMessage(g.Context, e)
 		if err != nil {
-			_ = h.Fail(g.Context, "storage_failed")
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if h.FailMessage(ctx, e) != nil {
+				_ = h.Fail(ctx, "storage_failed")
+			}
 			<-w.slots
 			return false
 		}
@@ -171,9 +175,13 @@ func (g *GoWS) handleMaintenanceEvent(event any) bool {
 			defer w.wg.Done()
 			defer func() { <-w.slots }()
 			var result error
+			var metadataOnly bool
 			defer func() {
 				if recover() != nil {
 					result = errors.New("storage panic")
+				}
+				if result != nil && metadataOnly {
+					result = sqlstorage.ErrMetadataWrite
 				}
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
@@ -187,6 +195,8 @@ func (g *GoWS) handleMaintenanceEvent(event any) bool {
 			}
 			result = g.storageEventHandler.handleSaveMessage(e, &status)
 			if result == nil {
+				p := e.Message.GetProtocolMessage()
+				metadataOnly = p == nil || p.GetType() != waE2E.ProtocolMessage_REVOKE
 				result = g.storageEventHandler.observeMaintenanceMessage(e)
 			}
 			if result == nil {
@@ -304,7 +314,7 @@ func (g *GoWS) processHistoryJob(ctx context.Context, w *maintenanceWorker, h *s
 		if notif.GetFileLength() > 64*1024*1024 {
 			return errors.New("history download exceeds bound")
 		}
-		blob, err := w.download(ctx, &notif, true)
+		blob, err := w.download(ctx, &notif)
 		if err != nil {
 			return err
 		}

@@ -5,17 +5,49 @@ import (
 	"errors"
 	"time"
 
+	"github.com/devlikeapro/gows/storage"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 )
 
-// DownloadHistorySync(..., true) waits for WhatsMeow's auxiliary stores but
-// logs several errors instead of returning them. Repeat the relevant public
-// store writes with checked errors before acknowledging the notification.
+// WhatsMeow's DownloadHistorySync writes aliases before returning the blob.
+// Keep its authenticated media transport, but verify identities before the
+// first history write. The offline audit never calls this method.
+func (g *GoWS) downloadHistoryBlob(ctx context.Context, n *waE2E.HistorySyncNotification) (*waHistorySync.HistorySync, error) {
+	data := n.InitialHistBootstrapInlinePayload
+	if data == nil {
+		var err error
+		data, err = g.Download(ctx, n)
+		if err != nil {
+			return nil, errors.New("history download failed")
+		}
+	}
+	blob, _, err := storage.DecodeHistoryBlob(data, 128<<20)
+	if err != nil {
+		return nil, err
+	}
+	if n.SyncType != nil && int32(n.GetSyncType()) != int32(blob.GetSyncType()) {
+		return nil, errors.New("history type mismatch")
+	}
+	return blob, nil
+}
+
 func (g *GoWS) persistHistoryAuxiliary(ctx context.Context, blob *waHistorySync.HistorySync) error {
 	if err := g.verifyHistoryMappings(ctx, blob.GetPhoneNumberToLidMappings()); err != nil {
 		return err
+	}
+	// Retain the pinned client's independent device settings and message
+	// secret handling on normal downloads, after mapping verification.
+	if blob.GlobalSettings != nil {
+		g.int.StoreGlobalSettings(ctx, blob.GlobalSettings)
+	}
+	if blob.CompanionMetaNonce != nil {
+		g.int.StoreCompanionMetaNonce(ctx, blob.GetCompanionMetaNonce())
+	}
+	if blob.GetSyncType() != waHistorySync.HistorySync_PUSH_NAME && len(blob.GetConversations()) > 0 {
+		g.int.StoreHistoricalMessageSecrets(ctx, blob.GetConversations())
 	}
 	if salt := blob.GetNctSalt(); len(salt) > 0 {
 		if err := g.Store.NCTSalt.PutNCTSalt(ctx, salt); err != nil {
@@ -140,10 +172,17 @@ func (g *GoWS) verifyHistoryMappings(ctx context.Context, pairs []*waHistorySync
 			byPN[pn] = active
 		}
 	}
-	// The provider compacts its input slice in place. Always read back from
-	// independent evidence, including when every mapping was already cached.
+	checked := make([]store.LIDMapping, 0, len(byPN))
+	for pn, lid := range byPN {
+		checked = append(checked, store.LIDMapping{PN: pn, LID: lid})
+	}
+	if err := g.Maintenance.BindHistoryMappings(ctx, checked, missing); err != nil {
+		return err
+	}
 	if len(missing) > 0 {
-		if err := aliases.PutManyLIDMappings(ctx, missing); err != nil {
+		// Negative lookups can be cached. Reload SQL only after the insert
+		// committed, never call the provider's overwriting history bulk writer.
+		if err := g.container.LIDMap.FillCache(ctx); err != nil {
 			return err
 		}
 	}
@@ -158,9 +197,6 @@ func (g *GoWS) verifyHistoryMappings(ctx context.Context, pairs []*waHistorySync
 		}
 		if forward != lid || reverse != pn {
 			return errors.New("history mapping readback mismatch")
-		}
-		if err := g.Maintenance.MapIdentity(ctx, lid.String(), pn.String()); err != nil {
-			return err
 		}
 	}
 	return nil

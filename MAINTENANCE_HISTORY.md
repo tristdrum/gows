@@ -33,3 +33,33 @@ hints cannot authorize a PN alias. Reassignment/removal invalidates affected
 window tokens, including a LID moving out of the selected chat; unresolved LIDs
 and unknown LID filters hold coverage. PostgreSQL uses one repeatable-read snapshot
 for mapping reconciliation and the page. No WhatsApp request is made.
+
+## Retained imports and reaction certainty
+
+Normal new jobs use the pinned client's media download, bounded decompression
+and a side-effect-free decoder before checking history aliases. The provider's
+combined download-and-store method can overwrite a newer alias and compact its
+input slice before verification. Use the current two-way mapping when several
+historical aliases exist. Insert only an unbound pair. Check the durable SQL
+mapping in the same transaction, including on retries, and reconcile the
+provider cache after adding new mappings. Global settings, nonce, salt and
+message secrets stay on the normal import path. A conflict keeps the job open.
+
+For a private, read-only inventory, run the installed history repair executable
+with `audit-imports --db /absolute/path/to/gows.db` on the verified session.
+It inspects exhausted storage failures only. It opens the existing database in
+read-only mode and emits aggregate counts. It does not contact WhatsApp or run
+session boot, handlers, receipts, dispatch or repair writes. External references
+are counted without downloading them. Inline records are bounded by compressed
+and expanded byte limits, depth, job count and message count. The first-seen
+synced reaction count includes only the original snapshot's reactions array.
+An absent ID could have been cleared, revoked or expired. A present ID alone
+does not prove the same live message. Never use this report as a replay manifest.
+
+Reaction chronology is independent of the voice maintenance page and release
+evidence. Keep unknown losses and interrupted registration conservative across
+restarts and rollback. The old storage cutoff remains on disk. Its versioned
+refinement survives only while it matches the broad cutoff. Per-session tables
+retain affected and revoked component IDs without message bodies. A previous
+writer can discard the refinement and will therefore restore broader uncertainty.
+Recovery does not rearm, acknowledge, delete or change existing jobs or holds.

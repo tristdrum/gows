@@ -51,7 +51,7 @@ func TestMaintenanceHistoryDownloadStoreAndAckFailures(t *testing.T) {
 			stored := false
 			failure := errors.New("fixture failure")
 			w := &maintenanceWorker{
-				download: func(context.Context, *waE2E.HistorySyncNotification, bool) (*waHistorySync.HistorySync, error) {
+				download: func(context.Context, *waE2E.HistorySyncNotification) (*waHistorySync.HistorySync, error) {
 					if stage == "download" {
 						return nil, failure
 					}
@@ -96,7 +96,7 @@ func TestMaintenanceHistoryDownloadStoreAndAckFailures(t *testing.T) {
 				jobs, err = h.HistoryJobs(ctx)
 				require.NoError(t, err)
 				require.True(t, jobs[0].Stored)
-				w.download = func(context.Context, *waE2E.HistorySyncNotification, bool) (*waHistorySync.HistorySync, error) {
+				w.download = func(context.Context, *waE2E.HistorySyncNotification) (*waHistorySync.HistorySync, error) {
 					t.Fatal("ack retry downloaded again")
 					return nil, nil
 				}

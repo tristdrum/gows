@@ -28,8 +28,7 @@ func (h *SQLMaintenanceHistoryStore) RegisterHistory(ctx context.Context, id str
 			return err
 		}
 		if count >= maintenanceMaxJobs {
-			s.Fault = "history_queue_full"
-			s.Since = time.Now().Unix() + 1
+			s.recordFault("history_queue_full")
 			return nil
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO gows_maintenance_history_jobs(id,notification,created) VALUES($1,$2,$3) ON CONFLICT(id) DO NOTHING`, id, notification, time.Now().Unix())
@@ -62,7 +61,12 @@ func (h *SQLMaintenanceHistoryStore) HistoryAcked(ctx context.Context, id string
 func (h *SQLMaintenanceHistoryStore) Prune(ctx context.Context) error {
 	return h.change(ctx, func(tx *sqlx.Tx, s *maintenanceState) error {
 		floor := time.Now().Add(-maintenanceRetention).Unix()
-		for _, q := range []string{`DELETE FROM gows_maintenance_activity WHERE timestamp<$1`, `DELETE FROM gows_maintenance_history_jobs WHERE created<$1 AND acked=TRUE`} {
+		for _, q := range []string{
+			`INSERT INTO gows_reaction_revoked(id) SELECT id FROM gows_maintenance_activity
+				WHERE timestamp<$1 AND deleted=TRUE ON CONFLICT(id) DO NOTHING`,
+			`DELETE FROM gows_maintenance_activity WHERE timestamp<$1`,
+			`DELETE FROM gows_maintenance_history_jobs WHERE created<$1 AND acked=TRUE`,
+		} {
 			if _, err := tx.ExecContext(ctx, q, floor); err != nil {
 				return err
 			}
