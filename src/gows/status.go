@@ -4,81 +4,94 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
+
+	"github.com/devlikeapro/gows/storage"
 	"github.com/samber/lo"
 	"github.com/samber/lo/mutable"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
-	"time"
 )
 
 const StatusParticipantsBatchSize = 5_000
 
-// SendStatusMessage sends a status message to a Broadcast list.
 func (gows *GoWS) SendStatusMessage(ctx context.Context, to types.JID, msg *waE2E.Message, extra whatsmeow.SendRequestExtra) (*whatsmeow.SendResponse, error) {
-	var err error
+	resp, _, err := gows.sendStatusMessage(ctx, to, msg, extra, "")
+	return resp, err
+}
 
-	allParticipants := extra.Participants
-	if len(allParticipants) == 0 {
-		// No participants provided, fetch them
-		allParticipants, err = gows.int.GetBroadcastListParticipants(ctx, to)
-		if err != nil {
-			return nil, err
-		}
-		// so we have ownId first
-		mutable.Reverse(allParticipants)
-	}
-
-	// Filter out only the right participants
-	validParticipants := lo.Filter(allParticipants, func(p types.JID, _ int) bool {
-		return p.Server == types.DefaultUserServer
-	})
-
-	participantsBatchSize := StatusParticipantsBatchSize
-	if len(extra.Participants) > 0 {
-		// If participants are provided, use the batch size of the participants
-		participantsBatchSize = len(extra.Participants)
-	}
-
-	batches := lo.Chunk(validParticipants, participantsBatchSize)
+func (gows *GoWS) sendStatusMessage(ctx context.Context, to types.JID, msg *waE2E.Message, extra whatsmeow.SendRequestExtra, digest string) (*whatsmeow.SendResponse, *storage.StatusReceipt, error) {
 	if extra.ID == "" {
 		extra.ID = gows.Client.GenerateMessageID()
 	}
-
-	errs := make([]error, 0)
-	ignored := len(allParticipants) - len(validParticipants)
-	gows.Log.Infof(
-		"Sending status message (%s) in %d batches - %d participants in total, %d per batch, %d ignored",
-		extra.ID,
-		len(batches),
-		len(validParticipants),
-		participantsBatchSize,
-		ignored,
-	)
-	for index, participants := range batches {
+	resolve := func() ([]types.JID, error) { return gows.int.GetBroadcastListParticipants(ctx, to) }
+	send := func(batch []types.JID) error {
 		batchExtra := extra
-		batchExtra.Participants = participants
-
+		batchExtra.Participants = batch
 		_, err := gows.Client.SendMessage(ctx, to, msg, batchExtra)
-		if err != nil {
-			gows.Log.Errorf("Failed to send message (%s) to (batch %d/%d): %v", extra.ID, index+1, len(batches), err)
-			errs = append(errs, fmt.Errorf("batch %d: %w", index+1, err))
+		if err == nil {
+			gows.Log.Infof("Status batch acknowledged (%s): %d participants", extra.ID, len(batch))
 		} else {
-			gows.Log.Infof("Sending status message (%s) to %d participants (batch %d/%d) - success", extra.ID, len(participants), index+1, len(batches))
+			gows.Log.Errorf("Status batch failed (%s)", extra.ID)
 		}
+		return err
 	}
+	receipt, err := dispatchStatus(ctx, gows.Storage.StatusReceipts, extra.ID, digest, extra.Participants, resolve, send)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &whatsmeow.SendResponse{ID: extra.ID, Timestamp: time.Now()}, receipt, nil
+}
 
-	if len(errs) > 0 {
-		err = errors.Join(errs...)
-		gows.Log.Errorf("Failed to send status message (%s): %v", extra.ID, err)
+// Resolve the current privacy list once. Every call into WhatsMeow has a
+// nonempty explicit batch, so it never needs to re-resolve recipients.
+func dispatchStatus(ctx context.Context, store storage.StatusReceiptStorage, id, digest string, participants []types.JID, resolve func() ([]types.JID, error), send func([]types.JID) error) (*storage.StatusReceipt, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	batchSize := len(participants)
+	if batchSize == 0 {
+		list, err := resolve()
+		if err != nil {
+			return nil, err
+		}
+		mutable.Reverse(list)
+		participants = list
+		batchSize = StatusParticipantsBatchSize
+	}
+	valid := lo.Filter(participants, func(p types.JID, _ int) bool {
+		return p.Server == types.DefaultUserServer && p.User != ""
+	})
+	if len(valid) == 0 {
+		return nil, errors.New("no valid status recipients")
+	}
+	batches := lo.Chunk(valid, batchSize)
+	if digest != "" {
+		if err := store.ReserveReceipt(ctx, id, digest, uint32(len(batches))); err != nil {
+			return nil, err
+		}
+	} else if err := store.CheckReceiptID(ctx, id); err != nil {
 		return nil, err
 	}
 
-	gows.Log.Infof("Sending status message (%s) - success", extra.ID)
-
-	result := &whatsmeow.SendResponse{
-		ID:        extra.ID,
-		Timestamp: time.Now(),
+	var errs []error
+	var acknowledged uint32
+	for i, batch := range batches {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := send(batch); err != nil {
+			errs = append(errs, fmt.Errorf("batch %d: %w", i+1, err))
+		} else {
+			acknowledged++
+		}
 	}
-	return result, nil
+	if len(errs) > 0 || digest == "" {
+		return nil, errors.Join(errs...)
+	}
+	// Losing the caller after the last ACK must not abandon the durable result.
+	finish, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return store.AcceptReceipt(finish, id, digest, acknowledged)
 }

@@ -277,19 +277,35 @@ func (gows *GoWS) emitEvent(data interface{}) {
 }
 
 func (gows *GoWS) SendMessage(ctx context.Context, to types.JID, msg *waE2E.Message, extra whatsmeow.SendRequestExtra) (message *events.Message, err error) {
+	message, _, err = gows.SendMessageWithReceipt(ctx, to, msg, extra, "")
+	return message, err
+}
+
+func (gows *GoWS) SendMessageWithReceipt(ctx context.Context, to types.JID, msg *waE2E.Message, extra whatsmeow.SendRequestExtra, digest string) (*events.Message, *storage.StatusReceipt, error) {
+	var receipt *storage.StatusReceipt
+	var err error
 	var resp whatsmeow.SendResponse
 
 	if to.User == "status" && to.Server == types.BroadcastServer {
 		// Broadcast messages (Status)
-		result, err := gows.SendStatusMessage(ctx, to, msg, extra)
+		result, accepted, err := gows.sendStatusMessage(ctx, to, msg, extra, digest)
+		receipt = accepted
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		resp = *result
 	} else {
+		if digest != "" {
+			return nil, nil, storage.ErrStatusInvalid
+		}
+		if extra.ID != "" {
+			if err := gows.Storage.StatusReceipts.CheckReceiptID(ctx, extra.ID); err != nil {
+				return nil, nil, err
+			}
+		}
 		resp, err = gows.Client.SendMessage(ctx, to, msg, extra)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
@@ -306,7 +322,7 @@ func (gows *GoWS) SendMessage(ctx context.Context, to types.JID, msg *waE2E.Mess
 	}
 	evt := &events.Message{Info: *info, Message: msg, RawMessage: msg}
 	gows.handleEvent(evt)
-	return evt, nil
+	return evt, receipt, nil
 }
 
 // MarkRead marks messages as read and emits a receipt event

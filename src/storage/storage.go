@@ -9,6 +9,7 @@ import (
 
 type Storage struct {
 	StatusHistory        StatusHistoryStorage
+	StatusReceipts       StatusReceiptStorage
 	Messages             MessageStorage
 	Contacts             ContactStorage
 	Chats                ChatStorage

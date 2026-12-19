@@ -42,6 +42,13 @@ func parseParticipantJIDs(participants []string) ([]types.JID, error) {
 }
 
 func (s *Server) SendMessage(ctx context.Context, req *__.MessageRequest) (*__.MessageResponse, error) {
+	if req.GetStatusReceipt() != nil {
+		return nil, errReceiptInvalid
+	}
+	return s.sendMessage(ctx, req)
+}
+
+func (s *Server) sendMessage(ctx context.Context, req *__.MessageRequest) (*__.MessageResponse, error) {
 	cli, err := s.Sm.Get(req.GetSession().GetId())
 	if err != nil {
 		return nil, err
@@ -507,7 +514,17 @@ func (s *Server) SendMessage(ctx context.Context, req *__.MessageRequest) (*__.M
 		}
 	}
 
-	res, err := cli.SendMessage(ctx, jid, message, extra)
+	var digest string
+	if req.StatusReceipt != nil {
+		digest, err = receiptDigest(req.StatusReceipt, req.Session.Id, req.Id, cli.GetOwnId().User)
+		if err != nil {
+			return nil, err
+		}
+		if !cli.IsConnected() || !cli.IsLoggedIn() {
+			return nil, errReceiptUnavailable
+		}
+	}
+	res, receipt, err := cli.SendMessageWithReceipt(ctx, jid, message, extra, digest)
 	if err != nil {
 		return nil, err
 	}
@@ -519,6 +536,9 @@ func (s *Server) SendMessage(ctx context.Context, req *__.MessageRequest) (*__.M
 		Id:        res.Info.ID,
 		Timestamp: res.Info.Timestamp.Unix(),
 		Message:   data,
+	}
+	if req.StatusReceipt != nil {
+		msg.Receipt = receiptResponse(req.StatusReceipt, req.Id, receipt)
 	}
 	return &msg, nil
 }

@@ -21,18 +21,48 @@ func (s *SQLStatusHistoryStore) beginPolicy(ctx context.Context, durable bool) (
 		}
 		return tx, rec, func() error { _ = tx.Rollback(); return nil }, nil
 	}
-	conn, err := s.db.Connx(ctx)
+	tx, finish, err := s.beginDurable(ctx)
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	_, rec, err := lockStatusPolicy(ctx, tx)
+	if err != nil {
+		return nil, nil, nil, errors.Join(err, finish())
+	}
+	return tx, rec, finish, nil
+}
+
+func finishStatusPolicy(finish func() error, result *error) {
+	if err := finish(); err != nil && *result == nil {
+		*result = err
+	}
+}
+
+// A receipt write must commit independently of the history policy and its lease.
+func (s *SQLStatusHistoryStore) beginDurable(ctx context.Context) (*sqlx.Tx, func() error, error) {
+	if s.db.DriverName() == "postgres" {
+		tx, err := s.db.BeginTxx(ctx, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		if _, err = tx.ExecContext(ctx, "SET LOCAL synchronous_commit=on"); err != nil {
+			_ = tx.Rollback()
+			return nil, nil, err
+		}
+		return tx, func() error { _ = tx.Rollback(); return nil }, nil
+	}
+	conn, err := s.db.Connx(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
 	var original int
 	if err = conn.GetContext(ctx, &original, "PRAGMA synchronous"); err != nil {
 		_ = conn.Close()
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	if original < 0 || original > 3 {
 		_ = conn.Close()
-		return nil, nil, nil, fmt.Errorf("invalid SQLite synchronous mode")
+		return nil, nil, fmt.Errorf("invalid SQLite synchronous mode")
 	}
 	var tx *sqlx.Tx
 	finish := func() error {
@@ -50,21 +80,12 @@ func (s *SQLStatusHistoryStore) beginPolicy(ctx context.Context, durable bool) (
 		return errors.Join(resetErr, closeErr)
 	}
 	if _, err = conn.ExecContext(ctx, "PRAGMA synchronous=FULL"); err != nil {
-		return nil, nil, nil, errors.Join(err, finish())
+		return nil, nil, errors.Join(err, finish())
 	}
 	tx, err = conn.BeginTxx(ctx, nil)
 	if err != nil {
-		return nil, nil, nil, errors.Join(err, finish())
+		return nil, nil, errors.Join(err, finish())
 	}
-	_, rec, err := lockStatusPolicy(ctx, tx)
-	if err != nil {
-		return nil, nil, nil, errors.Join(err, finish())
-	}
-	return tx, rec, finish, nil
-}
 
-func finishStatusPolicy(finish func() error, result *error) {
-	if err := finish(); err != nil && *result == nil {
-		*result = err
-	}
+	return tx, finish, nil
 }
