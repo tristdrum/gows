@@ -27,6 +27,10 @@ type GoWS struct {
 	Context context.Context
 	Storage *storage.Storage
 
+	// Set once by the session manager before serving requests.
+	BusinessCoverPrivateLogs bool
+	UsesMediaProxy           bool
+
 	events                 chan interface{}
 	cancelContext          context.CancelFunc
 	container              *sqlstorage.GContainer

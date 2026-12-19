@@ -81,6 +81,7 @@ service MessageService {
   rpc SetProfileName(ProfileNameRequest) returns (Empty);
   rpc SetProfileStatus(ProfileStatusRequest) returns (Empty);
   rpc SetProfilePicture(SetProfilePictureRequest) returns (Empty);
+  rpc BusinessCover(BusinessCoverRequest) returns (BusinessCoverResponse);
 
   //
   // Lids
@@ -339,6 +340,19 @@ message ProfileStatusRequest {
 message SetProfilePictureRequest {
   Session session = 1;
   bytes picture = 2;
+}
+
+message BusinessCoverRequest {
+  Session session = 1;
+  string expected_phone = 2;
+  // Omit the picture for a strictly read-only Business profile check.
+  bytes picture = 3;
+}
+
+message BusinessCoverResponse {
+  // Reads return business_profile_found or business_profile_absent.
+  // Writes return verified or unconfirmed.
+  string state = 1;
 }
 
 message CreateGroupRequest {
