@@ -68,6 +68,8 @@ func (s *Server) BusinessCover(ctx context.Context, req *pb.BusinessCoverRequest
 		}
 		return coverOwner{pn: pn, lid: cli.Store.GetLID().ToNonAD(), proxied: cli.UsesMediaProxy}, nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, 24*time.Second)
+	defer cancel()
 	state, err := runBusinessCover(ctx, cli.DangerousInternals(), owner, businessCoverHTTP, picture)
 	if err != nil {
 		return nil, err
@@ -114,6 +116,11 @@ func runBusinessCover(ctx context.Context, wire coverWire, owner func() (coverOw
 	if _, err = owner(); err != nil {
 		return "", err
 	}
+	// The outer RPC is bounded too. Do not dispatch a change without time
+	// to confirm its result, even when WhatsApp loses the acknowledgement.
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < 10*time.Second {
+		return "", status.Error(codes.DeadlineExceeded, "insufficient time to confirm Business cover")
+	}
 	_, setErr := wire.SendIQ(ctx, coverMutation(receipt))
 	// An explicit provider rejection is definitive. A lost acknowledgement
 	// still requires a fresh read; the mutation must never be replayed here.
@@ -121,13 +128,25 @@ func runBusinessCover(ctx context.Context, wire coverWire, owner func() (coverOw
 	if errors.As(setErr, &iqErr) && iqErr.Code >= 400 && iqErr.Code < 500 {
 		return "", coverProviderError(ctx, "update", setErr)
 	}
-	who, err = owner()
-	if err != nil {
-		return "unconfirmed", nil
-	}
-	after, err := readBusinessCover(ctx, wire, who, receipt.ID.String())
-	if err == nil && after.found && after.id == receipt.ID.String() {
-		return "verified", nil
+	for _, delay := range []time.Duration{0, time.Second, 2 * time.Second} {
+		if delay > 0 {
+			select {
+			case <-ctx.Done():
+				return "unconfirmed", nil
+			case <-time.After(delay):
+			}
+		}
+		who, err = owner()
+		if err != nil {
+			break
+		}
+		after, err := readBusinessCover(ctx, wire, who, receipt.ID.String())
+		if err != nil || !after.found {
+			break
+		}
+		if after.id == receipt.ID.String() {
+			return "verified", nil
+		}
 	}
 	return "unconfirmed", nil
 }

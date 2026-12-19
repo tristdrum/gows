@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 
 	"go.mau.fi/whatsmeow"
 	wa "go.mau.fi/whatsmeow/binary"
@@ -108,5 +109,5 @@ func uploadBusinessCover(ctx context.Context, client *http.Client, media *whatsm
 func coverMutation(r coverReceipt) whatsmeow.DangerousInfoQuery {
 	update := wa.Node{Tag: "cover_photo", Attrs: wa.Attrs{"op": "update", "id": r.ID.String(), "ts": r.Timestamp.String(), "token": r.HMAC}}
 	profile := wa.Node{Tag: "business_profile", Attrs: wa.Attrs{"v": "3", "mutation_type": "delta"}, Content: []wa.Node{update}}
-	return whatsmeow.DangerousInfoQuery{Namespace: "w:biz", Type: "set", To: types.ServerJID, Content: []wa.Node{profile}, NoRetry: true}
+	return whatsmeow.DangerousInfoQuery{Namespace: "w:biz", Type: "set", Timeout: 5 * time.Second, To: types.ServerJID, Content: []wa.Node{profile}, NoRetry: true}
 }

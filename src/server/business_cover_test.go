@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.mau.fi/whatsmeow"
 	wa "go.mau.fi/whatsmeow/binary"
@@ -128,6 +129,7 @@ func TestBusinessCoverApplyOnceAndReadback(t *testing.T) {
 		sets    int
 	}{
 		{"matching-lid", []*wa.Node{before, before, after}, nil, false, "verified", codes.OK, 1},
+		{"delayed-readback", []*wa.Node{before, before, before, after}, nil, false, "verified", codes.OK, 1},
 		{"lost-ack", []*wa.Node{before, after}, errors.New("transport lost"), false, "verified", codes.OK, 1},
 		{"unconfirmed", []*wa.Node{before, before, before}, nil, false, "unconfirmed", codes.OK, 1},
 		{"provider-rejected", []*wa.Node{before}, whatsmeow.ErrIQForbidden, false, "", codes.FailedPrecondition, 1},
@@ -164,7 +166,7 @@ func TestBusinessCoverApplyOnceAndReadback(t *testing.T) {
 					sets++
 					profile := q.Content.([]wa.Node)[0]
 					cover, ok := profile.GetOptionalChildByTag("cover_photo")
-					if !q.NoRetry || q.Namespace != "w:biz" || q.To != types.ServerJID || profile.Tag != "business_profile" || profile.Attrs["v"] != "3" || profile.Attrs["mutation_type"] != "delta" || !ok || cover.Attrs["op"] != "update" || cover.Attrs["id"] != id || cover.Attrs["ts"] != "123" || cover.Attrs["token"] != "test-signature" {
+					if q.Timeout <= 0 || q.Timeout > 5*time.Second || !q.NoRetry || q.Namespace != "w:biz" || q.To != types.ServerJID || profile.Tag != "business_profile" || profile.Attrs["v"] != "3" || profile.Attrs["mutation_type"] != "delta" || !ok || cover.Attrs["op"] != "update" || cover.Attrs["id"] != id || cover.Attrs["ts"] != "123" || cover.Attrs["token"] != "test-signature" {
 						t.Fatal("incorrect mutation")
 					}
 				}
