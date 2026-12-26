@@ -135,6 +135,12 @@ func (sm *SessionManager) unlockedBuild(name string, cfg SessionConfig) (*GoWS, 
 	if err != nil {
 		return nil, err
 	}
+	// WhatsMeow logs raw IQs (including upload authorisation) at DEBUG.
+	switch strings.ToUpper(cfg.Log.Level) {
+	case "INFO", "WARN", "ERROR":
+		gows.BusinessCoverPrivateLogs = true
+	}
+	gows.UsesMediaProxy = cfg.Proxy.Url != ""
 	sm.sessions[name] = gows
 
 	err = gows.SetProxyAddress(cfg.Proxy.Url)

@@ -10,7 +10,9 @@ import (
 
 func BuildStorage(container *sqlstorage.GContainer, gows *GoWS, cfg StorageConfig) *storage.Storage {
 	st := &storage.Storage{}
-	st.StatusHistory = container.NewStatusHistoryStorage()
+	status := container.NewStatusHistoryStorage()
+	st.StatusHistory = status
+	st.StatusReceipts = status
 	st.ChatEphemeralSetting = container.NewChatEphemeralSettingStorage()
 	st.ChatReadState = container.NewChatReadStateStorage()
 	st.Contacts = meowstorage.NewContactStorage(gows.Store)

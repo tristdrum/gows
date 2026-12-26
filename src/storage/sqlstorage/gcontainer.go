@@ -51,6 +51,10 @@ func New(dialect, address string, log waLog.Logger) (*GContainer, error) {
 		defer container.Close()
 		return nil, fmt.Errorf("failed to index message reactions: %w", err)
 	}
+	if err := gcontainer.installStatusReceipts(); err != nil {
+		defer container.Close()
+		return nil, fmt.Errorf("failed to install status receipts: %w", err)
+	}
 	return gcontainer, nil
 }
 

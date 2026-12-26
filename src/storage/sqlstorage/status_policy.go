@@ -251,6 +251,9 @@ func pruneStatuses(ctx context.Context, tx *sqlx.Tx, now int64) error {
 	if _, err = tx.ExecContext(ctx, "DELETE FROM gows_status_metadata WHERE expires_at_ms<=$1", now); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, "DELETE FROM gows_status_tombstones WHERE expires_at_ms<=$1", now)
+	if _, err = tx.ExecContext(ctx, "DELETE FROM gows_status_tombstones WHERE expires_at_ms<=$1", now); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "DELETE FROM gows_status_receipts WHERE expires_at_ms<=$1", now)
 	return err
 }
