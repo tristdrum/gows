@@ -61,7 +61,13 @@ func (h *SQLMaintenanceHistoryStore) HistoryAcked(ctx context.Context, id string
 func (h *SQLMaintenanceHistoryStore) Prune(ctx context.Context) error {
 	return h.change(ctx, func(tx *sqlx.Tx, s *maintenanceState) error {
 		floor := time.Now().Add(-maintenanceRetention).Unix()
+		// Preserve the contradictory observation as clock evidence only.
+		// A missing timestamp cannot disprove a conflict.
 		for _, q := range []string{
+			`INSERT INTO gows_reaction_clock_conflicts(id)
+				SELECT a.id FROM gows_maintenance_activity a JOIN gows_messages m ON m.id=a.id
+				WHERE a.timestamp<$1 AND a.deleted=FALSE AND a.timestamp IS DISTINCT FROM ` + providerSecondSQL(tx.DriverName()) + `
+				ON CONFLICT(id) DO NOTHING`,
 			`INSERT INTO gows_reaction_revoked(id) SELECT id FROM gows_maintenance_activity
 				WHERE timestamp<$1 AND deleted=TRUE ON CONFLICT(id) DO NOTHING`,
 			`DELETE FROM gows_maintenance_activity WHERE timestamp<$1`,

@@ -236,12 +236,13 @@ func (h *SQLMaintenanceHistoryStore) Page(ctx context.Context, q storage.Mainten
 // Retain existing stored notes for candidate recovery on first installation.
 // The tracking floor still prevents any retrospective quiet-chat assertion.
 func (h *SQLMaintenanceHistoryStore) Seed(ctx context.Context) error {
-	timestamp := `CAST(strftime('%s',timestamp) AS INTEGER)`
+	fallback := `CAST(strftime('%s',m.timestamp) AS INTEGER)`
 	if h.db.DriverName() == "postgres" {
-		timestamp = `CAST(EXTRACT(EPOCH FROM timestamp) AS BIGINT)`
+		fallback = `floor(EXTRACT(EPOCH FROM m.timestamp))::bigint`
 	}
+	timestamp := "COALESCE(" + providerSecondSQL(h.db.DriverName()) + "," + fallback + ")"
 	_, err := h.db.ExecContext(ctx, `INSERT INTO gows_maintenance_activity(id,provider_jid,jid,timestamp,from_me,identity_known,revision)
- SELECT id,jid,jid,`+timestamp+`,from_me,CASE WHEN jid LIKE '%@lid' THEN FALSE ELSE TRUE END,(SELECT revision FROM gows_maintenance_state WHERE id=1) FROM gows_messages
+ SELECT id,jid,jid,`+timestamp+`,from_me,CASE WHEN jid LIKE '%@lid' THEN FALSE ELSE TRUE END,(SELECT revision FROM gows_maintenance_state WHERE id=1) FROM gows_messages m
  WHERE is_real=TRUE AND `+maintenanceChatSQL("jid")+` AND `+maintenanceContentSQL(h.db.DriverName(), "data")+` AND timestamp >= $1 ON CONFLICT(id) DO NOTHING`, time.Now().Add(-maintenanceRetention).UTC())
 	return err
 }
@@ -252,15 +253,6 @@ func (h *SQLMaintenanceHistoryStore) Revoke(ctx context.Context, id string) erro
 		// Persist the provider target before physical deletion. A standalone
 		// action or a late original may have no ordinary activity row.
 		if _, err := tx.ExecContext(ctx, `INSERT INTO gows_reaction_revoked(id) VALUES($1) ON CONFLICT(id) DO NOTHING`, id); err != nil {
-			return err
-		}
-		// Deleting a standalone action also removes its link to the original.
-		// Preserve that exact indexed target now so a revoked removal can
-		// never make an older positive look current. No body or actor is kept.
-		if _, err := tx.ExecContext(ctx, `INSERT INTO gows_reaction_faults(id)
-			SELECT target FROM (SELECT `+reactionTargetExpr(tx.DriverName())+` AS target FROM gows_messages WHERE id=$1) AS revoked_action
-			WHERE target<>$1 AND length(target) BETWEEN 1 AND 128 AND trim(target)=target
-			ON CONFLICT(id) DO NOTHING`, id); err != nil {
 			return err
 		}
 		result, err := tx.ExecContext(ctx, `UPDATE gows_maintenance_activity SET deleted=TRUE,revision=(SELECT revision FROM gows_maintenance_state WHERE id=1) WHERE id=$1`, id)

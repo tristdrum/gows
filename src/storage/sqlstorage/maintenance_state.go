@@ -54,12 +54,16 @@ func (c *GContainer) NewMaintenanceHistoryStorage(ctx context.Context) (*SQLMain
 		`CREATE INDEX IF NOT EXISTS gows_maintenance_activity_order ON gows_maintenance_activity(timestamp,jid,id)`,
 		`CREATE TABLE IF NOT EXISTS gows_maintenance_writes(id TEXT NOT NULL,jid TEXT NOT NULL,timestamp TIMESTAMP NOT NULL,depth INTEGER NOT NULL,PRIMARY KEY(id,jid,timestamp))`,
 		`CREATE TABLE IF NOT EXISTS gows_reaction_faults(id TEXT PRIMARY KEY)`,
+		`CREATE TABLE IF NOT EXISTS gows_reaction_clock_conflicts(id TEXT PRIMARY KEY)`,
 		`CREATE TABLE IF NOT EXISTS gows_reaction_revoked(id TEXT PRIMARY KEY)`,
 		`CREATE TABLE IF NOT EXISTS gows_maintenance_history_jobs(id TEXT PRIMARY KEY,notification BYTEA NOT NULL,stored BOOLEAN NOT NULL DEFAULT FALSE,acked BOOLEAN NOT NULL DEFAULT FALSE,attempts INTEGER NOT NULL DEFAULT 0,last_error TEXT NOT NULL DEFAULT '',created BIGINT NOT NULL)`,
 	} {
 		if _, err := c.db.ExecContext(ctx, q); err != nil {
 			return nil, err
 		}
+	}
+	if err := c.installMaintenanceClock(ctx); err != nil {
+		return nil, err
 	}
 	if err := c.installMaintenanceTriggers(ctx); err != nil {
 		return nil, err

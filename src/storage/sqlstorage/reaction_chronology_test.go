@@ -316,3 +316,79 @@ func TestReactionChronologyRejectsFutureDatedInlineAndStaleCache(t *testing.T) {
 		}
 	}
 }
+
+func TestReactionLegacyClockConflictSurvivesPruneAndRestart(t *testing.T) {
+	ctx := context.Background()
+	c := newMaintenanceTestContainer(t)
+	ms := c.NewMessageStorage()
+	start := func() *SQLMaintenanceHistoryStore {
+		h, err := c.NewMaintenanceHistoryStorage(ctx)
+		require.NoError(t, err)
+		require.NoError(t, h.Connect(ctx))
+		require.NoError(t, h.OfflineComplete(ctx))
+		return h
+	}
+	h := start()
+	session := reactionSession
+	session.CheckMaintenance = true
+	original := groupReactionOriginal(t, ms, &waE2E.Message{Conversation: proto.String("fixture")})
+	original.Info.Timestamp = time.Now().UTC().Add(-maintenanceRetention - time.Hour).Truncate(time.Second)
+	failedReactionJob(t, h, "terminal", original.Info.Timestamp.Unix()-1, true)
+	other := groupReactionOriginal(t, ms, original.Message.Message)
+	other.Info.Timestamp = original.Info.Timestamp.In(time.FixedZone("local", 2*60*60)).Add(987 * time.Millisecond)
+	for _, m := range []*storage.StoredMessage{original, other} {
+		require.NoError(t, ms.UpsertOneMessage(m))
+		first := m.Info.Timestamp.Unix()
+		if m == original {
+			first -= 5
+		}
+		_, err := ms.db.Exec(`INSERT INTO gows_maintenance_activity(id,provider_jid,jid,timestamp,from_me,identity_known)
+		VALUES($1,$2,$2,$3,TRUE,TRUE)`, m.Info.ID, m.Info.Chat.String(), first)
+		require.NoError(t, err)
+	}
+	check := func() {
+		t.Helper()
+		require.False(t, chronologySummary(t, ms, session, original).OwnKnown)
+		require.True(t, chronologySummary(t, ms, session, other).OwnKnown)
+	}
+	check()
+	require.NoError(t, h.Prune(ctx))
+	var remaining int
+	require.NoError(t, ms.db.Get(&remaining, "SELECT COUNT(*) FROM gows_maintenance_activity"))
+	require.Zero(t, remaining)
+	check()
+	start()
+	check()
+}
+
+func TestReactionPruneScopedClockAndInvalidLegacyData(t *testing.T) {
+	ctx := context.Background()
+	ms, h, session := reactionChronologyFixture(t)
+	original := groupReactionOriginal(t, ms, &waE2E.Message{Conversation: proto.String("clock")})
+	original.Info.Timestamp = time.Now().UTC().Truncate(time.Second).Add(-maintenanceRetention - time.Hour)
+	other := groupReactionOriginal(t, ms, original.Message.Message)
+	other.Info.Timestamp = original.Info.Timestamp.Add(999900 * time.Microsecond)
+	for _, m := range []*storage.StoredMessage{original, other} {
+		require.NoError(t, ms.UpsertOneMessage(m))
+		first := m.Info.Timestamp.Unix()
+		if m == original {
+			first -= 2
+		}
+		_, err := ms.db.Exec(`INSERT INTO gows_maintenance_activity(id,provider_jid,jid,timestamp,from_me,identity_known) VALUES($1,$2,$2,$3,TRUE,TRUE)`, m.Info.ID, m.Info.Chat.String(), first)
+		require.NoError(t, err)
+	}
+	// A damaged row must neither clear the conflict nor block the entire session.
+	for id, data := range map[string]string{"broken": "{", "missing": "{}", "invalid": `{"Info":{"Timestamp":"bad"}}`} {
+		_, err := ms.db.Exec(`INSERT INTO gows_messages(id,jid,timestamp,from_me,is_real,data) VALUES ($1,$2,$3,TRUE,FALSE,$4)`, id, original.Info.Chat.String(), original.Info.Timestamp, data)
+		require.NoError(t, err)
+		_, err = ms.db.Exec(`INSERT INTO gows_maintenance_activity(id,provider_jid,jid,timestamp,from_me,identity_known) VALUES($1,$2,$2,$3,TRUE,TRUE)`, id, original.Info.Chat.String(), original.Info.Timestamp.Unix())
+		require.NoError(t, err)
+	}
+	require.True(t, chronologySummary(t, ms, session, original).OwnKnown)
+	require.NoError(t, h.Prune(ctx))
+	require.False(t, h.PersistenceUncertain())
+	require.True(t, chronologySummary(t, ms, session, original).OwnKnown, "a clock conflict alone only affects time-based coverage")
+	failedReactionJob(t, h, "terminal", original.Info.Timestamp.Unix()-1, true)
+	require.False(t, chronologySummary(t, ms, session, original).OwnKnown)
+	require.True(t, chronologySummary(t, ms, session, other).OwnKnown)
+}

@@ -19,12 +19,17 @@ var _ storage.ReactionReader = (*SqlMessageStore)(nil)
 // Only the unwrapped event Message is authoritative. RawMessage and the
 // source web payload can duplicate it or contain unrelated quoted messages.
 func reactionTargetExpr(dialect string) string {
+	return reactionTargetColumn(dialect, "data")
+}
+
+// column is either the indexed payload or OLD.data in the deletion trigger.
+func reactionTargetColumn(dialect, column string) string {
 	if dialect == "postgres" {
-		return "gows_reaction_target_v1(data)"
+		return "gows_reaction_target_v1(" + column + ")"
 	}
-	return `CASE WHEN json_valid(data) THEN COALESCE(
-		json_extract(data,'$.Message.reactionMessage.key.ID'),
-		json_extract(data,'$.Message.encReactionMessage.targetMessageKey.ID')) END`
+	return fmt.Sprintf(`CASE WHEN json_valid(%[1]s) THEN COALESCE(
+		json_extract(%[1]s,'$.Message.reactionMessage.key.ID'),
+		json_extract(%[1]s,'$.Message.encReactionMessage.targetMessageKey.ID')) END`, column)
 }
 
 // An additive expression index also covers retained actions. Do not advance
@@ -178,7 +183,9 @@ func (s SqlMessageStore) readReactionTargets(ctx context.Context, tx *sqlx.Tx, r
 	if checkMaintenance {
 		// Exclude revoked bodies before applying page bounds or decoding.
 		conditions = append(conditions, sq.Expr("NOT ("+reactionRevokedSQL("gows_messages.id")+")"))
-		firstSeen = "(SELECT a.timestamp FROM gows_maintenance_activity a WHERE a.id=gows_messages.id) AS first_seen_second"
+		firstSeen = `CASE WHEN EXISTS(SELECT 1 FROM gows_reaction_clock_conflicts c WHERE c.id=gows_messages.id)
+			THEN 0 ELSE (SELECT a.timestamp FROM gows_maintenance_activity a WHERE a.id=gows_messages.id)
+			END AS first_seen_second`
 	}
 	query, args, err := pageQuery(sq.Select("id", "jid", "from_me", "timestamp", firstSeen, "data").From(s.table.Name).Where(sq.And(conditions)), req.page, req.sorts)
 	if err != nil {

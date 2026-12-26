@@ -174,3 +174,27 @@ func TestReactionRevocationOnlyFollowsStandaloneKey(t *testing.T) {
 	require.False(t, chronologySummary(t, ms, session, target).OwnKnown)
 	require.True(t, chronologySummary(t, ms, session, other).OwnKnown)
 }
+
+func TestReactionRemovalArrivesBetweenRevokeAndDelete(t *testing.T) {
+	ctx := context.Background()
+	ms, h, session := reactionChronologyFixture(t)
+	original := groupReactionOriginal(t, ms, &waE2E.Message{Conversation: proto.String("fixture")})
+	other := groupReactionOriginal(t, ms, original.Message.Message)
+	at := original.Info.Timestamp.UnixMilli() + 1
+	add := standalone(original, session.Owner, "👍", at)
+	remove := standalone(original, session.Owner, "", at+1)
+	for _, m := range []*storage.StoredMessage{original, other, add} {
+		require.NoError(t, ms.UpsertOneMessage(m))
+	}
+	require.Equal(t, 1, chronologySummary(t, ms, session, original).Total)
+	require.NoError(t, h.Revoke(ctx, remove.Info.ID))
+	// The original may be unknown until after the revoke has committed.
+	require.NoError(t, ms.UpsertOneMessage(remove))
+	require.NoError(t, ms.DeleteMessage(remove.Info.ID))
+	require.NoError(t, h.Prune(ctx))
+	got := chronologySummary(t, ms, session, original)
+	require.Zero(t, got.Total, "an earlier positive must not return")
+	require.False(t, got.OwnKnown)
+	require.Nil(t, got.MyReaction)
+	require.True(t, chronologySummary(t, ms, session, other).OwnKnown)
+}

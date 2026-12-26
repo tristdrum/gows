@@ -63,3 +63,10 @@ refinement survives only while it matches the broad cutoff. Per-session tables
 retain affected and revoked component IDs without message bodies. A previous
 writer can discard the refinement and will therefore restore broader uncertainty.
 Recovery does not rearm, acknowledge, delete or change existing jobs or holds.
+
+When a revoked reaction is deleted, its original message ID comes from the
+deleted database row in that same transaction. A delayed removal cannot
+silently expose a previous reaction. Activity expiry preserves a conflicting
+original time as an ID-only clock warning. It limits time-based coverage
+without discarding otherwise verifiable reaction evidence. Seeding and expiry
+compare the same provider second across time zones and fractional seconds.
